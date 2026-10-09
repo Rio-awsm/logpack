@@ -93,9 +93,17 @@ Test 2: feed stdin in bursts with pauses.
 - Incident patterns come back `critical` / `alert`.
 
 ### Step 6: Never analyse a pattern twice
-Build: skip the LLM when `analyzed_hash == template_hash`. Re-classify only when drain3 reports `cluster_template_changed`.
-Test: run `python -m logpack run sample.log --debug` a second time.
-✅ **0 LLM calls** on the second run.
+Build:
+- Skip the LLM when a template's hash is already in `analyses`.
+- On a drain3 change (`cluster_created` / `cluster_template_changed`), restart the pattern's 3-second wait. Templates only ever get more general (a word turns into `<*>`, never back), so re-classification is limited.
+- The run summary shows `served from store`, `classified` and `re-classified`.
+
+Tests:
+- Run the same file again → **0 calls**.
+- `--reset` (drain3 rebuilt, 35 patterns + 12 changes) → **0 calls**, all 35 served from the store.
+- One new line and one variant of a known line → 1 call: classified 1, re-classified 1, 98% cached.
+- Replaying those lines → 0 calls.
+✅ Every pattern hits the LLM once per distinct template.
 
 ### Step 7: Metrics + cost
 Build: `metrics.py` tracks lines, patterns, prompt, cached and output tokens, and calls.

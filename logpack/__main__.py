@@ -50,6 +50,10 @@ def cmd_run(args):
     print(f"\nlines {p.clusterer.lines:,} -> patterns {len(p.clusterer.clusters())} | "
           f"LLM calls {len(p.calls)} | snapshots {p.prompt.snapshots} | {time.perf_counter() - t0:.1f}s")
     print(f"tokens prompt {total.prompt:,} | cached {total.cached:,} ({hit:.0%}) | output {total.output:,}")
+    s = p.stats
+    print(f"drain events: created {s['cluster_created']}, changed {s['cluster_template_changed']} | "
+          f"served from store {s['served_from_store']} | LLM classified {s['classified']}, "
+          f"re-classified {s['reclassified']}")
 
 
 def cmd_patterns(args):

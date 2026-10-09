@@ -2,6 +2,7 @@
 import queue
 import threading
 import time
+from collections import Counter
 from dataclasses import dataclass
 from typing import Iterator
 
@@ -51,9 +52,13 @@ class Pipeline:
         self.use_llm = use_llm
         self.log = log
         self.calls: list[Call] = []
-        self.analyzed = {r[0] for r in self.store.db.execute("SELECT template_hash FROM analyses")}
+        self.stats: Counter = Counter()
+        self.analyzed ={r[0] for r in self.store.db.execute("SELECT template_hash FROM analyses")}
+        known = [r for r in self.store.patterns() if r["name"]]
         self.prompt = PromptBuilder([(r["cluster_id"], r["template"], r["name"], r["severity"], r["action"])
-                                     for r in self.store.patterns() if r["name"]])
+                                     for r in known])
+        # clusters that already have a verdict: a new verdict for them counts as a re-classification
+        self.classified_cids: set[int] = {r["cluster_id"] for r in known}
         # cluster_id -> wall time it became pending; leftovers from earlier runs are due immediately
         self.pending: dict[int, float] = {r["cluster_id"]: 0.0 for r in self.store.unanalyzed()}
 
@@ -62,8 +67,15 @@ class Pipeline:
         if r is None:
             return None
         self.store.observe(r)
-        if r["change_type"] != "none" and template_hash(r["template_mined"]) not in self.analyzed:
-            self.pending.setdefault(r["cluster_id"], time.monotonic())
+        change = r["change_type"]
+        if change != "none":
+            self.stats[change] += 1
+            if template_hash(r["template_mined"]) in self.analyzed:
+                self.stats["served_from_store"] += 1
+                self.pending.pop(r["cluster_id"], None)
+            else:
+                # (re)start the settle timer: Drain3 templates only ever generalise, so this always ends
+                self.pending[r["cluster_id"]] = time.monotonic()
         return r
 
     def tick(self, final: bool = False) -> None:
@@ -100,6 +112,8 @@ class Pipeline:
             self.analyzed.add(template_hash(tpl))
             self.prompt.add_analyzed(v.id, tpl, v.name, v.severity, v.action)
             self.pending.pop(v.id, None)
+            self.stats["reclassified" if v.id in self.classified_cids else "classified"] += 1
+            self.classified_cids.add(v.id)
 
         missing = len(items) - len(verdicts)
         hit = usage.cached / usage.prompt if usage.prompt else 0
