@@ -34,6 +34,7 @@ HEADERS = [re.compile("^" + p) for p in (
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 # Access logs carry no level, so the status class is put first for Drain3 to route 5xx apart from 2xx
 ACCESS_STATUS = re.compile(r'"[A-Z]+ \S+ HTTP/[\d.]+" ([1-5])\d\d ')
+ACCESS_TIME = re.compile(r"\[(\d{2}/\w{3}/\d{4}:\d{2}:\d{2}:\d{2} [+-]\d{4})\]")
 HTTP_CLASS = {"1": "HTTP_INFO", "2": "HTTP_OK", "3": "HTTP_REDIRECT", "4": "HTTP_CLIENT_ERROR", "5": "HTTP_SERVER_ERROR"}
 LEVELS = {"TRACE", "DEBUG", "INFO", "NOTICE", "WARN", "WARNING", "ERROR", "ERR", "SEVERE", "FATAL",
           "CRITICAL", "CRIT", "ALERT", "EMERG", "FAILURE"}
@@ -106,6 +107,9 @@ def split_header(line: str) -> tuple[str | None, str]:
             break
     line = _hoist_level(line)
     status = ACCESS_STATUS.search(line)
+    if status and ts is None:  # access logs keep their time in brackets mid-line: [10/Oct/2026:14:13:20 +0000]
+        stamp = ACCESS_TIME.search(line)
+        ts = stamp.group(1) if stamp else None
     if status:  # digit-free word: Drain3 turns any token containing a digit into <*>
         line = f"{HTTP_CLASS[status.group(1)]} {line}"
     return ts, line

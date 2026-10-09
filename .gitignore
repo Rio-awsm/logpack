@@ -4,3 +4,6 @@ data/
 *.log
 __pycache__/
 *.pyc
+
+# example logs are meant to ship with the repo
+!examples/*.log

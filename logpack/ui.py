@@ -69,7 +69,7 @@ def gradient(lines: list[str], a=BRAND_A, b=BRAND_B) -> Text:
 
 def clock(ts: str | None) -> str | None:
     """HH:MM:SS out of any header/timestamp format, or None."""
-    m = re.search(r"\d{2}:\d{2}:\d{2}", ts or "")
+    m = re.search(r"(?<!\d)\d{2}:\d{2}:\d{2}", ts or "")  # (?<!\d): never start inside a year like 2026:14
     return m.group(0) if m else None
 
 
