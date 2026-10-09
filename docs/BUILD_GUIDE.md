@@ -12,7 +12,8 @@ Pipe in logs. Drain3 groups the lines into a small set of patterns. Gemini 2.5 F
 | Cache minimum | Cached block must be **≥ 2,048 tokens** for 2.5 Flash-Lite. Under that, the gateway returns **400** "Cached content is too small" | Measured in step 5. The LiteLLM docs' figure of 1,024 is wrong for this model |
 | Cache hits | Read `usage.prompt_tokens_details.cached_tokens` | Probe + LiteLLM docs |
 | JSON output | `response_format={"type":"json_object","response_schema":{...}}` | Probe returned valid JSON |
-| Clustering | `drain3` `TemplateMiner.add_log_message()` returns `change_type`, `cluster_id`, `template_mined` | drain3 docs |
+| Clustering | `drain3` (depth 5, similarity 0.7) after normalization: ANSI stripped, JSON flattened, 11 header formats stripped, HTTP status class put first | Grid search on 11 LogHub datasets: mean grouping accuracy 0.62 → 0.735 |
+| Cache TTL | 120s for file runs, 600s for stdin streams (`--ttl` overrides). Storage is billed for the whole TTL | Step 7 cost breakdown |
 | UI | `rich.live.Live` + `Layout` / `Table` / `Panel` (no textual) | rich docs |
 | Prices per 1M tokens | input $0.10 · cached $0.01 · output $0.40 · cache storage $1.00/hour | ai.google.dev/pricing |
 
@@ -106,11 +107,22 @@ Tests:
 ✅ Every pattern hits the LLM once per distinct template.
 
 ### Step 7: Metrics + cost
-Build: `metrics.py` tracks lines, patterns, prompt, cached and output tokens, and calls.
-- Raw tokens are estimated as `raw_chars / chars_per_token`. Calibrate the ratio once by sending 200 raw lines and reading `prompt_tokens`.
-- Cost = `(uncached×0.10 + cached×0.01 + out×0.40)/1e6`, plus cache storage.
-Test: `python -m logpack run sample.log --stats`
-✅ Prints lines→patterns, tokens sent vs raw (labelled *est.*), cache hit %, and $ actual vs $ raw. The numbers should add up by hand.
+Build: `metrics.py` tracks lines, patterns, prompt, cached and output tokens, calls and caches created.
+- Raw tokens = `raw_chars / chars_per_token`. Run `python -m logpack.metrics --calibrate sample.log` once; it measures with 2 real calls, `(prompt_tokens with 300 lines − without) / chars`, and saves to `data/calibration.json`. The measured value is **1.645**, so the 3.5 default would have understated the raw baseline by more than half.
+- Cost = uncached×$0.10 + cached×$0.01 + output×$0.40, plus cache creation and storage. **Conservative**: the first call on each new cache pays full input price for its cached tokens (Google publishes no creation rate), plus storage for the full TTL.
+Test: `python -m logpack run sample.log --fresh --stats`
+✅ Fresh run measured:
+- 50,000 → 35 patterns (1,429x)
+- 6,145 vs ~2.76M raw tokens (449x fewer; raw wouldn't even fit the 1M context window)
+- 78% cache hit rate
+- **$0.00142 vs $0.276 (194x cheaper)**
+
+Every line in the breakdown checks out by hand. A re-run reports "no LLM calls, $0" instead of a misleading 0x.
+
+### Step 7b: Scenario suite (20 scenarios + stream + re-runs)
+Build: `scripts/scenarios.py` runs 11 real LogHub logs (scored against the correct pattern for each line) and synthetic edge cases: nginx 5xx, JSON, Java/Python tracebacks, messy input, very varied input, empty input, a single line, and the 50k sample. Each scenario gets its own database.
+Test: `python scripts/scenarios.py --no-llm` (free), then `python scripts/scenarios.py --show`.
+✅ See the results section below. Every LLM run is appended to `data/cost_ledger.jsonl`; `python -m logpack.metrics --ledger` shows the total.
 
 ### Step 8: Live dashboard
 Build: `ui.py` uses `Live(layout, refresh_per_second=4)` with three stat panels (lines→patterns, tokens sent vs raw, cache hit %), a table of the latest patterns (name, severity, action, count), and a strip of alerts. Accept `-` for stdin.
@@ -125,8 +137,42 @@ Test: run it after Step 8.
 
 ---
 
+## Scenario suite results (2026-10-10, final run)
+
+21 scenarios, 168 checks, **all pass**. Each scenario's checks include: every pattern classified, the cache hit rate, noise not over-alerted, expected verdicts, and a re-run making **0** LLM calls.
+
+| Scenario | Lines → patterns | Grouping accuracy* | Cache hit | x cheaper than raw |
+|---|---|---|---|---|
+| HDFS / Apache / OpenSSH | 2k → 23 / 6 / 24 | 0.94 / 1.00 / 0.93 | 64–95% | 13–23x |
+| Zookeeper / Spark / HealthApp / BGL | 2k → 41 / 29 / 75 / 108 | 0.96 / 0.92 / 1.00 / 0.94 | 70–80% | 3–10x |
+| Linux / Android / OpenStack / Proxifier | 2k → 117 / 152 / 35 / 98 | 0.62 / 0.63 / 0.24 / 0.00 | 63–83% | 2–27x |
+| nginx 5xx / JSON / Java / Python / messy | 0.3–3k → 5–8 | – | 84–97% | 7–41x |
+| very varied input (every line different) | 400 → 358 | – | 91% | **0x (logpack costs more)** |
+| 50k app sample, file / stream | 50k → 36 | – | 78% / 89% | **260x / 118x** |
+
+*Grouping accuracy is LogPAI's metric against LogHub's correct answers. Mean 0.745, up from 0.62 after the fixes below.
+
+- **BGL:** 100% of the 143 lines labelled as anomalies land in `watch`/`alert` patterns; 13.8% of normal lines land in `alert` patterns.
+- **Cost:** the gateway charged $0.034 for the full suite, against $0.062 from our conservative model. Real cost is about 1.8x **lower** than reported.
+
+**Fixes the suite forced:**
+- Normalization: header stripping for 11 formats, ANSI, JSON flattening, moving the level word to the front.
+- Access logs: the HTTP status class goes first as a digit-free word.
+- Masks: `<LONG>` for 200+ character runs, and `0x` hex.
+- drain3 depth 5 / similarity 0.7 (grid search).
+- 500-character cap on templates sent to the LLM.
+- UTF-8 console output on Windows.
+
+**Limits (honest):**
+- Savings scale with lines per pattern. Every line unique → no savings; 2k-line samples → 2–27x; 50k lines → 260x.
+- Variable-length messages (Proxifier) and OpenStack's request logs still group poorly; that's a known drain3 weakness.
+
+---
+
 ## Gotchas
 - On 2.5 Flash-Lite, a cached block under 2,048 tokens is a **400 error**, not a silent skip. `llm.py` retries once without `cache_control`. Always check `cached_tokens`.
 - Each re-snapshot creates a new cache, which costs storage. Keep the TTL short (600s) and re-snapshot rarely.
 - Keep the system text byte-identical: no timestamps, no counts, stable ordering.
+- drain3 routes only on the first `depth − 3` words; everything after is compared by similarity. That's why the level word is moved to the front.
+- Any word containing a digit is treated as variable by drain3. Marker words must be digit-free (`HTTP_SERVER_ERROR`, not `HTTP_5XX`).
 - `.env` holds the API key. Never commit it.

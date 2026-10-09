@@ -59,9 +59,9 @@ def _now() -> str:
 
 
 class Store:
-    def __init__(self, path=config.DB_PATH, reset: bool = False, forget: bool = False, flush_every: int = 1000):
+    def __init__(self, path=None, reset: bool = False, forget: bool = False, flush_every: int = 1000):
         """reset: wipe pattern counts. forget: also wipe LLM analyses (a truly fresh start)."""
-        self.db = sqlite3.connect(path)
+        self.db = sqlite3.connect(path or config.DB_PATH)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript(SCHEMA)

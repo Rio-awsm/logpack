@@ -1,5 +1,6 @@
 """CLI entry point: python -m logpack <command> ..."""
 import argparse
+import sys
 import time
 from collections import Counter
 
@@ -33,10 +34,13 @@ def cmd_cluster(args):
 
 
 def cmd_run(args):
-    from logpack.llm import Usage
+    from logpack import config
+    from logpack.metrics import Metrics
     from logpack.pipeline import Pipeline, iter_with_ticks
 
-    p = Pipeline(reset=args.reset, forget=args.fresh, use_llm=not args.no_llm, log=print if args.debug else (lambda *_: None))
+    ttl = args.ttl or (config.CACHE_TTL_STREAM if args.src == "-" else config.CACHE_TTL_FILE)
+    p = Pipeline(ttl=ttl, reset=args.reset, forget=args.fresh, use_llm=not args.no_llm,
+                 log=print if args.debug else (lambda *_: None))
     t0 = time.perf_counter()
     for n, raw in enumerate(iter_with_ticks(args.src)):
         if raw is not None:
@@ -45,15 +49,17 @@ def cmd_run(args):
             p.tick()
     p.close()
 
-    total = sum((c.usage for c in p.calls), Usage())
-    hit = total.cached / total.prompt if total.prompt else 0
-    print(f"\nlines {p.clusterer.lines:,} -> patterns {len(p.clusterer.clusters())} | "
-          f"LLM calls {len(p.calls)} | snapshots {p.prompt.snapshots} | {time.perf_counter() - t0:.1f}s")
-    print(f"tokens prompt {total.prompt:,} | cached {total.cached:,} ({hit:.0%}) | output {total.output:,}")
+    m = Metrics.from_pipeline(p)
+    m.record(f"run {args.src}")
+    print(f"\n{time.perf_counter() - t0:.1f}s | snapshots {p.prompt.snapshots} | cache TTL {ttl}")
+    print("\n".join(m.headline()))
     s = p.stats
-    print(f"drain events: created {s['cluster_created']}, changed {s['cluster_template_changed']} | "
+    print(f"drain events      : created {s['cluster_created']}, changed {s['cluster_template_changed']} | "
           f"served from store {s['served_from_store']} | LLM classified {s['classified']}, "
           f"re-classified {s['reclassified']}")
+    if args.stats:
+        print("\ncost breakdown (USD)")
+        print("\n".join(m.breakdown()))
 
 
 def cmd_patterns(args):
@@ -71,6 +77,7 @@ def cmd_patterns(args):
 
 
 def main():
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # Windows consoles default to cp1252
     ap = argparse.ArgumentParser(prog="logpack")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
@@ -86,6 +93,8 @@ def main():
     p.add_argument("--fresh", action="store_true", help="--reset and also forget all LLM analyses")
     p.add_argument("--debug", action="store_true", help="print one line per LLM call")
     p.add_argument("--no-llm", action="store_true", help="cluster only")
+    p.add_argument("--stats", action="store_true", help="print the cost breakdown")
+    p.add_argument("--ttl", help="cache TTL, e.g. 300s (default: 120s for files, 600s for stdin)")
     p.set_defaults(func=cmd_run)
 
     p = sub.add_parser("patterns", help="list stored patterns")

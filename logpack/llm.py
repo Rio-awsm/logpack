@@ -76,8 +76,11 @@ def _usage(resp) -> Usage:
     return Usage(u.prompt_tokens or 0, (details and details.cached_tokens) or 0, u.completion_tokens or 0)
 
 
+MAX_TEMPLATE_CHARS = 500  # safety net; giant tokens are already masked as <LONG>
+
+
 def format_items(items: list[tuple[int, str]]) -> str:
-    return "\n".join(f"{i} | {tpl}" for i, tpl in items)
+    return "\n".join(f"{i} | {tpl[:MAX_TEMPLATE_CHARS]}" for i, tpl in items)
 
 
 def basic_messages(items: list[tuple[int, str]]) -> list[dict]:

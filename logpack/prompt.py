@@ -124,16 +124,14 @@ Return JSON matching the schema: {"results": [{"id", "name", "severity", "action
 Return exactly one result for every id in the batch to classify, using the id given. Do not return
 results for catalog entries."""
 
-CACHE_CONTROL = {"type": "ephemeral", "ttl": config.CACHE_TTL}
-
-
 def catalog_line(cid: int, template: str, name: str, severity: str, action: str) -> str:
     return f"{cid} | {severity}/{action} | {name} | {template}"
 
 
 class PromptBuilder:
-    def __init__(self, known: list[tuple[int, str, str, str, str]]):
+    def __init__(self, known: list[tuple[int, str, str, str, str]], ttl: str = config.CACHE_TTL):
         """known: (cluster_id, template, name, severity, action) already analysed, first-seen order."""
+        self.cache_control = {"type": "ephemeral", "ttl": ttl}
         self.snapshot = list(known)
         self.tail: list[tuple[int, str, str, str, str]] = []
         self.snapshots = 0
@@ -160,6 +158,6 @@ class PromptBuilder:
                      + "\n".join(catalog_line(*t) for t in self.tail) + "\n\n")
         user += "## Classify these NEW templates (id | template)\n" + format_items(items)
         return [
-            {"role": "system", "content": [{"type": "text", "text": self.system_text, "cache_control": CACHE_CONTROL}]},
+            {"role": "system", "content": [{"type": "text", "text": self.system_text, "cache_control": self.cache_control}]},
             {"role": "user", "content": user},
         ]

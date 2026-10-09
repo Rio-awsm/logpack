@@ -24,9 +24,17 @@ PRICE_CACHED = 0.01
 PRICE_OUTPUT = 0.40
 PRICE_CACHE_STORAGE_PER_HOUR = 1.00
 
+# Drain3 clustering (tuned on LogHub samples via scripts/scenarios.py, see docs)
+DRAIN_DEPTH = 5
+DRAIN_SIM_TH = 0.7
+
 # Prompt caching. LiteLLM docs say 1,024, but gemini-2.5-flash-lite rejects explicit caches
 # under 2,048 tokens with a 400 ("Cached content is too small"), measured 2026-10-10.
-CACHE_TTL = "600s"
+# Storage is billed for the whole TTL, so a file run (done in seconds) uses a short TTL and a live
+# stream (new patterns can arrive minutes apart) a long one so the cache isn't re-created.
+CACHE_TTL_FILE = "120s"
+CACHE_TTL_STREAM = "600s"
+CACHE_TTL = CACHE_TTL_STREAM
 MIN_CACHE_TOKENS = 2048
 RESNAPSHOT_AFTER = 25  # tail patterns before the cached catalog is rebuilt
 

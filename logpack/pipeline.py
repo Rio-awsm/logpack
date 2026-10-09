@@ -46,23 +46,27 @@ class Call:
 
 
 class Pipeline:
-    def __init__(self, reset: bool = False, forget: bool = False, use_llm: bool = True, log=print):
+    def __init__(self, reset: bool = False, forget: bool = False, use_llm: bool = True, log=print,
+                 ttl: str = config.CACHE_TTL):
+        self.ttl = ttl
         self.clusterer = Clusterer(reset=reset or forget)
         self.store = Store(reset=reset, forget=forget)
         self.use_llm = use_llm
         self.log = log
         self.calls: list[Call] = []
         self.stats: Counter = Counter()
+        self.raw_chars = 0
         self.analyzed ={r[0] for r in self.store.db.execute("SELECT template_hash FROM analyses")}
         known = [r for r in self.store.patterns() if r["name"]]
         self.prompt = PromptBuilder([(r["cluster_id"], r["template"], r["name"], r["severity"], r["action"])
-                                     for r in known])
+                                     for r in known], ttl=ttl)
         # clusters that already have a verdict: a new verdict for them counts as a re-classification
         self.classified_cids: set[int] = {r["cluster_id"] for r in known}
         # cluster_id -> wall time it became pending; leftovers from earlier runs are due immediately
         self.pending: dict[int, float] = {r["cluster_id"]: 0.0 for r in self.store.unanalyzed()}
 
     def feed(self, raw: str) -> dict | None:
+        self.raw_chars += len(raw)
         r = self.clusterer.add(raw)
         if r is None:
             return None
