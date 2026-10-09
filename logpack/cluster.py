@@ -84,5 +84,9 @@ class Clusterer:
     def clusters(self):
         return self.miner.drain.clusters
 
+    def template(self, cluster_id: int) -> str | None:
+        cl = self.miner.drain.id_to_cluster.get(cluster_id)
+        return cl.get_template() if cl else None
+
     def save(self):
         self.miner.save_state("end_of_run")

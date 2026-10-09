@@ -8,7 +8,7 @@ import json
 from dataclasses import dataclass
 from typing import Literal
 
-from openai import OpenAI
+from openai import BadRequestError, OpenAI
 from pydantic import BaseModel, ValidationError
 
 from logpack import config
@@ -85,14 +85,27 @@ def basic_messages(items: list[tuple[int, str]]) -> list[dict]:
             {"role": "user", "content": "Classify these templates (id | template):\n" + format_items(items)}]
 
 
+def without_cache_control(messages: list[dict]) -> list[dict]:
+    return [{**m, "content": [{k: v for k, v in part.items() if k != "cache_control"} for part in m["content"]]}
+            if isinstance(m["content"], list) else m for m in messages]
+
+
+def _create(messages: list[dict], max_tokens: int):
+    kwargs = dict(model=config.MODEL, temperature=0, max_tokens=max_tokens,
+                  response_format={"type": "json_object", "response_schema": RESPONSE_SCHEMA})
+    try:
+        return client.chat.completions.create(messages=messages, **kwargs)
+    except BadRequestError as e:
+        if "Cached content is too small" not in str(e):
+            raise
+        return client.chat.completions.create(messages=without_cache_control(messages), **kwargs)
+
+
 def complete(messages: list[dict], max_tokens: int = 2048) -> tuple[Verdicts, Usage]:
     """One gateway call returning validated verdicts; retries once if the JSON doesn't validate."""
     usage = Usage()
     for attempt in (1, 2):
-        resp = client.chat.completions.create(
-            model=config.MODEL, messages=messages, temperature=0, max_tokens=max_tokens,
-            response_format={"type": "json_object", "response_schema": RESPONSE_SCHEMA},
-        )
+        resp = _create(messages, max_tokens)
         usage += _usage(resp)
         try:
             return Verdicts.model_validate_json(resp.choices[0].message.content), usage

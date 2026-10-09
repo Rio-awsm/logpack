@@ -9,7 +9,7 @@ Pipe in logs. Drain3 groups the lines into a small set of patterns. Gemini 2.5 F
 | LLM | `gemini-2.5-flash-lite` via the LiteLLM gateway in `.env` | Gateway `/v1/models` lists it |
 | Client | `openai` Python SDK with `base_url=LITELLM_BASE_URL` | Gateway is OpenAI-compatible |
 | Caching | **Explicit**: `cache_control: {"type":"ephemeral","ttl":"600s"}` on the system block | Probe: 7,774/7,789 tokens cached. Implicit caching gave **0** hits, so don't rely on it |
-| Cache minimum | Cached block must be **≥ 1,024 tokens**, or LiteLLM silently skips caching | LiteLLM docs |
+| Cache minimum | Cached block must be **≥ 2,048 tokens** for 2.5 Flash-Lite. Under that, the gateway returns **400** "Cached content is too small" | Measured in step 5. The LiteLLM docs' figure of 1,024 is wrong for this model |
 | Cache hits | Read `usage.prompt_tokens_details.cached_tokens` | Probe + LiteLLM docs |
 | JSON output | `response_format={"type":"json_object","response_schema":{...}}` | Probe returned valid JSON |
 | Clustering | `drain3` `TemplateMiner.add_log_message()` returns `change_type`, `cluster_id`, `template_mined` | drain3 docs |
@@ -19,7 +19,7 @@ Pipe in logs. Drain3 groups the lines into a small set of patterns. Gemini 2.5 F
 ## How the prompt is laid out (the core idea)
 
 ```
-[SYSTEM, cached]  instructions + severity rubric + 8 worked examples   (padding to clear 1,024 tokens)
+[SYSTEM, cached]  instructions + severity rubric + 27 worked examples  (~2,400 tokens, clears 2,048)
                   + CATALOG SNAPSHOT: known patterns, first-seen order, no counts
 [USER, not cached] patterns added since the snapshot (the "tail")
                    + this batch of NEW patterns to classify (≤ 20)
@@ -79,9 +79,18 @@ Test: `python -m logpack.llm --test "Connection refused to db <IP>:<NUM>"`
 ✅ Valid JSON with severity `high` or `critical` and action `alert`.
 
 ### Step 5: Cache-aware prompt + batching
-Build: `prompt.py` builds the layout above. Log `sha256(system_text)[:8]` on every call. In `run`, batch new patterns (flush at 20 patterns or every 3 seconds).
-Test: `python -m logpack run sample.log --debug`. The debug output shows one line per call: `hash | prompt_tokens | cached_tokens`.
-✅ The hash stays the same between re-snapshots, the cached block is ≥ 1,024 tokens, and calls after the first show `cached_tokens / prompt_tokens ≥ 0.8`.
+Build:
+- `prompt.py` builds the layout above.
+- `pipeline.py` sends a new pattern to the LLM once it has settled for 3 seconds (drain3 refines new templates early on), at most 20 per call. Stdin gets idle ticks so waiting patterns flush when the stream goes quiet.
+- `run` logs `sha256(system_text)[:8]` on every call.
+- `--fresh` also wipes the saved analyses.
+
+Test 1: `python -m logpack run sample.log --fresh --debug` shows one line per call: `sys hash | batch | prompt | cached`.
+Test 2: feed stdin in bursts with pauses.
+✅ Every call caches the full fixed block, and the hash only changes on a re-snapshot. Measured results:
+- File run: 2 calls, 78% hit rate.
+- Streamed in bursts: 5 calls, **89%** hit rate, 91–98% after the snapshot rebuild.
+- Incident patterns come back `critical` / `alert`.
 
 ### Step 6: Never analyse a pattern twice
 Build: skip the LLM when `analyzed_hash == template_hash`. Re-classify only when drain3 reports `cluster_template_changed`.
@@ -109,7 +118,7 @@ Test: run it after Step 8.
 ---
 
 ## Gotchas
-- A cached block under 1,024 tokens is **silently** not cached. Always check `cached_tokens`.
+- On 2.5 Flash-Lite, a cached block under 2,048 tokens is a **400 error**, not a silent skip. `llm.py` retries once without `cache_control`. Always check `cached_tokens`.
 - Each re-snapshot creates a new cache, which costs storage. Keep the TTL short (600s) and re-snapshot rarely.
 - Keep the system text byte-identical: no timestamps, no counts, stable ordering.
 - `.env` holds the API key. Never commit it.

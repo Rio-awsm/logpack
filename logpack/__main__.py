@@ -32,6 +32,26 @@ def cmd_cluster(args):
         print(f"{cl.cluster_id:>4} {cl.size:>8,}  {cl.get_template()}")
 
 
+def cmd_run(args):
+    from logpack.llm import Usage
+    from logpack.pipeline import Pipeline, iter_with_ticks
+
+    p = Pipeline(reset=args.reset, forget=args.fresh, use_llm=not args.no_llm, log=print if args.debug else (lambda *_: None))
+    t0 = time.perf_counter()
+    for n, raw in enumerate(iter_with_ticks(args.src)):
+        if raw is not None:
+            p.feed(raw)
+        if raw is None or n % 500 == 0:
+            p.tick()
+    p.close()
+
+    total = sum((c.usage for c in p.calls), Usage())
+    hit = total.cached / total.prompt if total.prompt else 0
+    print(f"\nlines {p.clusterer.lines:,} -> patterns {len(p.clusterer.clusters())} | "
+          f"LLM calls {len(p.calls)} | snapshots {p.prompt.snapshots} | {time.perf_counter() - t0:.1f}s")
+    print(f"tokens prompt {total.prompt:,} | cached {total.cached:,} ({hit:.0%}) | output {total.output:,}")
+
+
 def cmd_patterns(args):
     store = Store()
     rows = store.patterns()
@@ -55,6 +75,14 @@ def main():
     p.add_argument("--reset", action="store_true", help="forget saved Drain3 state first")
     p.add_argument("--top", type=int, default=20)
     p.set_defaults(func=cmd_cluster)
+
+    p = sub.add_parser("run", help="cluster + classify new patterns with the cached LLM prompt")
+    p.add_argument("src", help="log file, or - for stdin")
+    p.add_argument("--reset", action="store_true", help="forget Drain3 state and pattern counts (keeps analyses)")
+    p.add_argument("--fresh", action="store_true", help="--reset and also forget all LLM analyses")
+    p.add_argument("--debug", action="store_true", help="print one line per LLM call")
+    p.add_argument("--no-llm", action="store_true", help="cluster only")
+    p.set_defaults(func=cmd_run)
 
     p = sub.add_parser("patterns", help="list stored patterns")
     p.add_argument("--service", help="only this service, e.g. db-pool")

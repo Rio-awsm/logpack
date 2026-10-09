@@ -24,9 +24,10 @@ PRICE_CACHED = 0.01
 PRICE_OUTPUT = 0.40
 PRICE_CACHE_STORAGE_PER_HOUR = 1.00
 
-# Prompt caching: LiteLLM silently skips caching below 1,024 tokens
+# Prompt caching. LiteLLM docs say 1,024, but gemini-2.5-flash-lite rejects explicit caches
+# under 2,048 tokens with a 400 ("Cached content is too small"), measured 2026-10-10.
 CACHE_TTL = "600s"
-MIN_CACHE_TOKENS = 1024
+MIN_CACHE_TOKENS = 2048
 RESNAPSHOT_AFTER = 25  # tail patterns before the cached catalog is rebuilt
 
 # Batching new patterns into one LLM call

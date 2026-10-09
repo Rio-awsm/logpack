@@ -1,0 +1,115 @@
+"""Ingest -> cluster -> store -> batch new templates -> cached LLM classification."""
+import queue
+import threading
+import time
+from dataclasses import dataclass
+from typing import Iterator
+
+from logpack import config, llm
+from logpack.cluster import Clusterer, iter_lines
+
+
+def iter_with_ticks(src: str, idle: float = 0.5) -> Iterator[str | None]:
+    """Yield lines; for stdin also yield None after `idle` seconds of silence so batches still flush."""
+    if src != "-":
+        yield from iter_lines(src)
+        return
+    q: queue.Queue = queue.Queue(maxsize=10_000)
+    done = object()
+
+    def reader():
+        for line in iter_lines(src):
+            q.put(line)
+        q.put(done)
+
+    threading.Thread(target=reader, daemon=True).start()
+    while True:
+        try:
+            item = q.get(timeout=idle)
+        except queue.Empty:
+            yield None
+            continue
+        if item is done:
+            return
+        yield item
+from logpack.prompt import PromptBuilder
+from logpack.store import Store, template_hash
+
+
+@dataclass
+class Call:
+    system_hash: str
+    batch: int
+    usage: llm.Usage
+    secs: float
+
+
+class Pipeline:
+    def __init__(self, reset: bool = False, forget: bool = False, use_llm: bool = True, log=print):
+        self.clusterer = Clusterer(reset=reset or forget)
+        self.store = Store(reset=reset, forget=forget)
+        self.use_llm = use_llm
+        self.log = log
+        self.calls: list[Call] = []
+        self.analyzed = {r[0] for r in self.store.db.execute("SELECT template_hash FROM analyses")}
+        self.prompt = PromptBuilder([(r["cluster_id"], r["template"], r["name"], r["severity"], r["action"])
+                                     for r in self.store.patterns() if r["name"]])
+        # cluster_id -> wall time it became pending; leftovers from earlier runs are due immediately
+        self.pending: dict[int, float] = {r["cluster_id"]: 0.0 for r in self.store.unanalyzed()}
+
+    def feed(self, raw: str) -> dict | None:
+        r = self.clusterer.add(raw)
+        if r is None:
+            return None
+        self.store.observe(r)
+        if r["change_type"] != "none" and template_hash(r["template_mined"]) not in self.analyzed:
+            self.pending.setdefault(r["cluster_id"], time.monotonic())
+        return r
+
+    def tick(self, final: bool = False) -> None:
+        """Classify pending templates that have settled for BATCH_SECONDS (all of them when final)."""
+        if not self.use_llm:
+            return
+        now = time.monotonic()
+        due = sorted(cid for cid, t in self.pending.items() if final or now - t >= config.BATCH_SECONDS)
+        for i in range(0, len(due), config.BATCH_SIZE):
+            self._classify(due[i:i + config.BATCH_SIZE])
+
+    def _classify(self, cids: list[int]) -> None:
+        items = []
+        for cid in cids:
+            tpl = self.clusterer.template(cid)
+            if tpl is None or template_hash(tpl) in self.analyzed:
+                self.pending.pop(cid, None)  # gone, or this exact template was analysed already
+            else:
+                items.append((cid, tpl))
+        if not items:
+            return
+
+        system_hash = self.prompt.system_hash
+        t0 = time.perf_counter()
+        verdicts, usage = llm.classify(items, self.prompt.messages(items))
+        self.calls.append(Call(system_hash, len(items), usage, time.perf_counter() - t0))
+
+        templates = dict(items)
+        for v in verdicts:
+            tpl = templates[v.id]
+            if template_hash(tpl) in self.analyzed:
+                continue  # duplicate id in the reply
+            self.store.save_analysis(tpl, v.name, v.severity, v.action, v.reason)
+            self.analyzed.add(template_hash(tpl))
+            self.prompt.add_analyzed(v.id, tpl, v.name, v.severity, v.action)
+            self.pending.pop(v.id, None)
+
+        missing = len(items) - len(verdicts)
+        hit = usage.cached / usage.prompt if usage.prompt else 0
+        self.log(f"call {len(self.calls):>2} | sys {system_hash} | batch {len(items):>2} | prompt {usage.prompt:>5} "
+                 f"| cached {usage.cached:>5} ({hit:4.0%}) | out {usage.output:>5} | {self.calls[-1].secs:4.1f}s"
+                 + (f" | {missing} missing, retry next tick" if missing else ""))
+
+    def close(self) -> None:
+        self.tick(final=True)
+        if self.pending:  # one retry pass for verdicts the model skipped
+            self.tick(final=True)
+        self.clusterer.save()
+        self.store.close()
