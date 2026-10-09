@@ -1,0 +1,5 @@
+drain3==0.9.11
+rich==15.0.0
+openai==3.28.0
+python-dotenv==1.2.4
+pydantic==2.14.0
