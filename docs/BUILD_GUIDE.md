@@ -65,9 +65,13 @@ Test: run it twice.
 ✅ Prints ≤ 60 patterns for 50k lines, and the second run shows the **same cluster ids**.
 
 ### Step 3: Pattern store
-Build: `store.py` creates the SQLite table `patterns(cluster_id PK, template, template_hash, count, first_seen, name, severity, action, analyzed_hash)`. Upsert on every line, batching commits every 1k lines.
-Test: `python -c "import sqlite3; print(sqlite3.connect('data/logpack.db').execute('select count(*), sum(count) from patterns').fetchone())"`
-✅ Pattern count matches Step 2, and `sum(count)` equals the number of lines. Re-running does not duplicate rows.
+Build: `store.py` uses two tables.
+- `patterns(cluster_id PK, template, template_hash, level, service, count, first_seen, last_seen)` holds live counts and is wiped together with drain3 state on `--reset`.
+- `analyses(template_hash PK, name, severity, action, reason, ...)` holds LLM verdicts and is **never wiped**.
+
+Upserts are batched: one transaction per 1k lines.
+Test: `python -m logpack cluster sample.log --reset` then `python -m logpack patterns --service db-pool`
+✅ 35 rows, `sum(count)` = 50,000, and the database matches drain3 state exactly. Re-running doesn't duplicate rows. Error patterns span exactly the incident window. Analyses survive `--reset`, and a changed template shows up as unanalysed again.
 
 ### Step 4: Classify one pattern
 Build: `llm.py` defines `classify(templates) -> list[{template_id, name, severity, action, reason}]` using the JSON schema. Severity is one of `low|medium|high|critical`; action is one of `ignore|watch|alert`.
