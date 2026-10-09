@@ -56,7 +56,15 @@ class Pipeline:
         self.calls: list[Call] = []
         self.stats: Counter = Counter()
         self.raw_chars = 0
-        self.analyzed ={r[0] for r in self.store.db.execute("SELECT template_hash FROM analyses")}
+        self.first_ts: dict[int, str] = {}  # cluster_id -> header/timestamp of its first line
+        self.last_ts: dict[int, str] = {}  # cluster_id -> header/timestamp of its latest line
+        # template_hash -> (name, severity, action, reason); kept in memory so other threads (the UI)
+        # can read verdicts without touching this thread's SQLite connection
+        self.verdicts: dict[str, tuple[str, str, str, str]] = {
+            r[0]: tuple(r[1:]) for r in self.store.db.execute(
+                "SELECT template_hash, name, severity, action, reason FROM analyses")}
+        self.analyzed = self.verdicts  # membership checks read as "already analysed"
+        self.on_classify = None  # optional callback(batch_size) fired before each LLM call
         known = [r for r in self.store.patterns() if r["name"]]
         self.prompt = PromptBuilder([(r["cluster_id"], r["template"], r["name"], r["severity"], r["action"])
                                      for r in known], ttl=ttl)
@@ -71,6 +79,9 @@ class Pipeline:
         if r is None:
             return None
         self.store.observe(r)
+        if r["ts"]:
+            self.first_ts.setdefault(r["cluster_id"], r["ts"])
+            self.last_ts[r["cluster_id"]] = r["ts"]
         change = r["change_type"]
         if change != "none":
             self.stats[change] += 1
@@ -102,6 +113,8 @@ class Pipeline:
         if not items:
             return
 
+        if self.on_classify:
+            self.on_classify(len(items))
         system_hash = self.prompt.system_hash
         t0 = time.perf_counter()
         verdicts, usage = llm.classify(items, self.prompt.messages(items))
@@ -113,7 +126,7 @@ class Pipeline:
             if template_hash(tpl) in self.analyzed:
                 continue  # duplicate id in the reply
             self.store.save_analysis(tpl, v.name, v.severity, v.action, v.reason)
-            self.analyzed.add(template_hash(tpl))
+            self.verdicts[template_hash(tpl)] = (v.name, v.severity, v.action, v.reason)
             self.prompt.add_analyzed(v.id, tpl, v.name, v.severity, v.action)
             self.pending.pop(v.id, None)
             self.stats["reclassified" if v.id in self.classified_cids else "classified"] += 1
@@ -125,9 +138,11 @@ class Pipeline:
                  f"| cached {usage.cached:>5} ({hit:4.0%}) | out {usage.output:>5} | {self.calls[-1].secs:4.1f}s"
                  + (f" | {missing} missing, retry next tick" if missing else ""))
 
-    def close(self) -> None:
-        self.tick(final=True)
-        if self.pending:  # one retry pass for verdicts the model skipped
+    def close(self, final: bool = True) -> None:
+        """final=False (e.g. quitting the UI) skips the last LLM pass; pending patterns are picked up next run."""
+        if final:
             self.tick(final=True)
+            if self.pending:  # one retry pass for verdicts the model skipped
+                self.tick(final=True)
         self.clusterer.save()
         self.store.close()

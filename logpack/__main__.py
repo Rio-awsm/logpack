@@ -62,6 +62,12 @@ def cmd_run(args):
         print("\n".join(m.breakdown()))
 
 
+def cmd_ui(args):
+    from logpack.ui import run
+
+    run(args.src, follow=args.follow, rate=args.rate, reset=args.reset, fresh=args.fresh, ttl=args.ttl)
+
+
 def cmd_patterns(args):
     store = Store()
     rows = store.patterns()
@@ -96,6 +102,15 @@ def main():
     p.add_argument("--stats", action="store_true", help="print the cost breakdown")
     p.add_argument("--ttl", help="cache TTL, e.g. 300s (default: 120s for files, 600s for stdin)")
     p.set_defaults(func=cmd_run)
+
+    p = sub.add_parser("ui", help="live dashboard (replay or follow a log file)")
+    p.add_argument("src", help="log file")
+    p.add_argument("--follow", action="store_true", help="keep reading as the file grows (like tail -f)")
+    p.add_argument("--rate", type=float, default=0, help="replay at N lines/s (default: full speed)")
+    p.add_argument("--reset", action="store_true", help="forget Drain3 state and pattern counts (keeps analyses)")
+    p.add_argument("--fresh", action="store_true", help="--reset and also forget all LLM analyses")
+    p.add_argument("--ttl", help="cache TTL, e.g. 300s (default: 120s for files, 600s with --follow)")
+    p.set_defaults(func=cmd_ui)
 
     p = sub.add_parser("patterns", help="list stored patterns")
     p.add_argument("--service", help="only this service, e.g. db-pool")

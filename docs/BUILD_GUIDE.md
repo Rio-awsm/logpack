@@ -14,7 +14,7 @@ Pipe in logs. Drain3 groups the lines into a small set of patterns. Gemini 2.5 F
 | JSON output | `response_format={"type":"json_object","response_schema":{...}}` | Probe returned valid JSON |
 | Clustering | `drain3` (depth 5, similarity 0.7) after normalization: ANSI stripped, JSON flattened, 11 header formats stripped, HTTP status class put first | Grid search on 11 LogHub datasets: mean grouping accuracy 0.62 → 0.735 |
 | Cache TTL | 120s for file runs, 600s for stdin streams (`--ttl` overrides). Storage is billed for the whole TTL | Step 7 cost breakdown |
-| UI | `rich.live.Live` + `Layout` / `Table` / `Panel` (no textual) | rich docs |
+| UI | **Textual 8.2.8**: thread worker plus `call_from_thread` snapshots every 0.25s; DataTable, Digits, Sparkline, RichLog; custom `logpack` theme plus 6 dark themes | Textual docs (Context7) and a headless pilot test |
 | Prices per 1M tokens | input $0.10 · cached $0.01 · output $0.40 · cache storage $1.00/hour | ai.google.dev/pricing |
 
 ## How the prompt is laid out (the core idea)
@@ -41,7 +41,8 @@ logpack/
   llm.py        gateway client, classify(), summarize()
   prompt.py     cache-aware prompt builder
   metrics.py    token, cost and cache counters
-  ui.py         rich dashboard
+  pipeline.py   ingest → cluster → store → batch → cached LLM
+  ui.py         Textual live dashboard
 scripts/gen_logs.py   noisy sample log with a planted incident
 data/                 logpack.db, drain3_state.bin (gitignored)
 ```
@@ -120,15 +121,27 @@ Test: `python -m logpack run sample.log --fresh --stats`
 Every line in the breakdown checks out by hand. A re-run reports "no LLM calls, $0" instead of a misleading 0x.
 
 ### Step 7b: Scenario suite (20 scenarios + stream + re-runs)
-Build: `scripts/scenarios.py` runs 11 real LogHub logs (scored against the correct pattern for each line) and synthetic edge cases: nginx 5xx, JSON, Java/Python tracebacks, messy input, very varied input, empty input, a single line, and the 50k sample. Each scenario gets its own database.
-Test: `python scripts/scenarios.py --no-llm` (free), then `python scripts/scenarios.py --show`.
+(The suite script and its test data were removed after the run, at the user's request; the results are kept below.)
+Build: a scenario harness ran 11 real LogHub logs (scored against the correct pattern for each line) and synthetic edge cases: nginx 5xx, JSON, Java/Python tracebacks, messy input, very varied input, empty input, a single line, and the 50k sample. Each scenario gets its own database.
 ✅ See the results section below. Every LLM run is appended to `data/cost_ledger.jsonl`; `python -m logpack.metrics --ledger` shows the total.
 
 ### Step 8: Live dashboard
-Build: `ui.py` uses `Live(layout, refresh_per_second=4)` with three stat panels (lines→patterns, tokens sent vs raw, cache hit %), a table of the latest patterns (name, severity, action, count), and a strip of alerts. Accept `-` for stdin.
-Test (PowerShell): `Get-Content sample.log -Wait | python -m logpack run - --ui`
-Test (Git Bash or Docker): `tail -f sample.log | python -m logpack run - --ui` or `docker logs -f <ctr> 2>&1 | python -m logpack run - --ui`
-✅ Numbers update live, no flicker. Appending new incident lines makes an alert appear.
+Build: `ui.py` is a Textual app, launched with `python -m logpack ui <file> [--follow] [--rate N] [--fresh|--reset] [--ttl]`.
+- **Header:** gradient `logpack` logo, tagline, source, model, cache TTL, and a status pill (LIVE / FOLLOWING / PAUSED / DONE) with elapsed time and speed.
+- **4 KPI tiles** with big numbers: compression (with a lines/s sparkline), tokens sent vs raw, cache hit % (with a meter), cost vs raw.
+- **Patterns table**, sorted by severity then count. Severity is an icon plus label (`▲ CRIT`, `● HIGH`, `◐ MED`, `○ LOW`), never colour alone. The title shows severity counts.
+- **Right column:** an alerts & watch feed stamped with each pattern's **first-seen log time**, an LLM call log (batch size, % cached, seconds), and a detail panel (verdict reason, first/last seen, full template).
+- **Keys:** `p` pause, `f` filter (all / watch+alert / alert), `/` search, `+`/`-` replay speed, `t` theme, `q` quit (fast, no final LLM pass; state is saved).
+- **Severity palette** `#4f9cf9 / #f2cc0c / #ff7f11 / #ef2f6e`, validated with the dataviz checker on 3 dark terminal backgrounds (worst normal-vision ΔE 18.1, all ≥ 3:1 contrast). Light terminals can't separate yellow from orange, so the dashboard ships dark themes only.
+- **Input is a file, not stdin:** Textual reads the keyboard from the console, so piped stdin would fight it. Use `--follow` for growing logs (`docker logs -f c > app.log`).
+
+Test: `python -m logpack ui sample.log --fresh --rate 3000` (demo), and `python -m logpack ui app.log --follow` while appending lines.
+✅ Headless pilot tests:
+- Replay: 50k → 36 patterns, 4 calls, 88–90% cache hit.
+- Filter, search, theme and selection all work.
+- Follow: appended incident lines alert within seconds.
+- Pause holds exactly; resume catches up.
+- Quit takes under 0.2s, and quitting mid-replay saves state.
 
 ### Step 9: Incident summary + demo
 Build: `python -m logpack summary` sends the cached catalog plus the top pattern counts and alerts, and returns a short incident summary of 5 bullets. Add a `README` with a demo GIF.
