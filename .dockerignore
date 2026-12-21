@@ -1,0 +1,7 @@
+*
+!logpack
+!pyproject.toml
+!requirements.txt
+!README.md
+!LICENSE
+**/__pycache__

@@ -1,0 +1,33 @@
+# cp .env.example .env, fill it in, then: docker compose up -d
+services:
+  logpack:
+    build: .
+    image: logpack
+    restart: unless-stopped
+    ports:
+      # Local only. Before opening these to a network, set LOGPACK_TOKEN and put TLS in front.
+      - "127.0.0.1:7575:7575"
+      - "127.0.0.1:5514:5514/udp"
+    environment:
+      LOGPACK_BASE_URL:
+      LOGPACK_API_KEY:
+      LOGPACK_MODEL:
+      LOGPACK_TOKEN:
+      LOGPACK_PRICE_INPUT:
+      LOGPACK_PRICE_CACHED:
+      LOGPACK_PRICE_OUTPUT:
+      LOGPACK_SYSLOG_PORT: "5514"
+      # Every container on this host. Narrow it down with names or globs: "api,web-*,!postgres"
+      LOGPACK_DOCKER: "${LOGPACK_DOCKER-*}"
+      # Host log files, as mounted below: "/host/log/nginx/*.log"
+      LOGPACK_FILES:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"  # to reach Ollama or another model server on the host
+    volumes:
+      - logpack-data:/data
+      - /var/log:/host/log:ro
+      # Access to this socket is as good as root on the host. Remove it (and set LOGPACK_DOCKER to nothing)
+      # if you would rather send logs over syslog or HTTP.
+      - /var/run/docker.sock:/var/run/docker.sock
+volumes:
+  logpack-data:

@@ -1,5 +1,9 @@
 # logpack: Plan and Build Guide
 
+> **Historical.** This is the build log of the first version: one file in, one gateway, one process. Its measurements
+> still hold, but the commands (`run`, `ui`, `cluster`, `patterns`), the `.env` settings and the file layout have
+> changed, and Step 9 (incident summary) was never built. For how logpack works today, see the [README](../README.md).
+
 Pipe in logs. Drain3 groups the lines into a small set of patterns. Gemini 2.5 Flash-Lite classifies each new pattern exactly once, using a cached prompt. A terminal dashboard shows how much you saved.
 
 ## Verified decisions (checked 2026-10-10)

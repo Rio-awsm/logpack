@@ -2,7 +2,7 @@
 
     python scripts/simulate_live.py examples/nginx_access.log live.log --rate 100
 
-Then, in a second terminal:  python -m logpack ui live.log --follow
+Then, in two more terminals:  logpack serve --file live.log   and   logpack dash
 """
 import argparse
 import time

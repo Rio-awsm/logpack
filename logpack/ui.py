@@ -1,10 +1,10 @@
-"""logpack live dashboard (Textual).
+"""The terminal dashboard (Textual). A viewer only: it polls a feed and never touches the logs itself.
 
-    python -m logpack ui sample.log --fresh --rate 3000   # replay a file at 3,000 lines/s (demo)
-    python -m logpack ui app.log --follow                  # tail a growing log, like tail -f
+    logpack dash                        # attach to a running server, from any machine
+    logpack replay app.log --rate 3000  # play a file through a private in-process engine
 
-The pipeline runs in a thread worker and owns its SQLite connection; every 0.25 s it hands the UI an
-immutable Snapshot through call_from_thread, so widgets are only touched on the UI thread.
+A feed is anything with state(since) -> dict: client.RemoteFeed over HTTP, or an engine.Engine directly.
+Polling runs in a thread worker and hands each state to the UI thread through call_from_thread.
 
 Severity colours were validated with the dataviz palette checker (CVD + normal-vision separation and
 contrast) on dark terminal surfaces, and always come with an icon + label, never colour alone.
@@ -12,11 +12,8 @@ contrast) on dark terminal surfaces, and always come with an icon + label, never
 from __future__ import annotations
 
 import re
-import threading
 import time
-from collections import deque
 from dataclasses import dataclass
-from pathlib import Path
 
 from rich.text import Text
 from textual import work
@@ -25,11 +22,15 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.theme import Theme
 from textual.widgets import DataTable, Digits, Footer, Input, RichLog, Sparkline, Static
+from textual.worker import get_current_worker
 
-from logpack import config
-from logpack.metrics import Metrics
-from logpack.pipeline import Pipeline
-from logpack.store import template_hash
+from logpack.client import ServerError
+from logpack.metrics import Metrics, ratio
+from logpack.sources import ReplaySource
+
+POLL_SECONDS = 0.5
+RETRY_SECONDS = 2.0
+ACTIVE_SECONDS = 900
 
 # ------------------------------------------------------------------ brand + encodings
 LOGO = ["╻  ┏━┓┏━╸┏━┓┏━┓┏━╸╻┏ ",
@@ -44,7 +45,7 @@ SEVERITY = {  # name: (icon, label, colour, rank)
     "low": ("○", "LOW", "#4f9cf9", 0),
 }
 ACTION = {"alert": ("⚠", "ALERT"), "watch": ("◉", "watch"), "ignore": ("·", "ignore")}
-FILTERS = ["all", "watch + alert", "alert only"]
+FILTERS = ["all", "watch + alert", "alert only", "seen in the last 15 min"]
 DARK_THEMES = ["logpack", "tokyo-night", "catppuccin-mocha", "dracula", "nord", "gruvbox", "rose-pine"]
 
 LOGPACK_THEME = Theme(
@@ -80,6 +81,13 @@ def human(n: float) -> str:
     return f"{n:,.0f}"
 
 
+def age(seconds: float) -> str:
+    for unit, size in (("d", 86400), ("h", 3600), ("m", 60)):
+        if seconds >= size:
+            return f"{int(seconds // size)}{unit} ago"
+    return "now" if seconds < 10 else f"{int(seconds)}s ago"
+
+
 def sev_badge(sev: str | None) -> Text:
     if sev not in SEVERITY:
         return Text("⟳ …", style="dim italic")
@@ -95,7 +103,7 @@ def action_badge(action: str | None) -> Text:
     return Text(f"{icon} {label}", style=style)
 
 
-# ------------------------------------------------------------------ worker -> UI data
+# ------------------------------------------------------------------ feed -> UI data
 @dataclass(frozen=True)
 class Row:
     cid: int
@@ -105,21 +113,10 @@ class Row:
     severity: str | None
     action: str | None
     reason: str | None
-    first_ts: str | None = None  # log timestamp of the first line
-    last_ts: str | None = None
-
-
-@dataclass(frozen=True)
-class Snapshot:
-    status: str
-    lines: int
-    rows: tuple[Row, ...]
-    metrics: Metrics
-    rate: float
-    rate_hist: tuple[float, ...]
-    calls: tuple[str, ...]  # new LLM call lines since the last snapshot
-    alerts: tuple[Row, ...]  # patterns that newly got a watch/alert verdict
-    elapsed: float
+    first_ts: str  # log time
+    last_ts: str
+    last_wall: float  # when the latest line arrived, server clock
+    sources: dict[str, int]
 
 
 # ------------------------------------------------------------------ widgets
@@ -188,12 +185,22 @@ class LogpackApp(App):
     #alerts { height: 1fr; }
     #calls { height: 8; }
     #detail { height: 12; }
+    /* small windows: give the room to the patterns and the alerts */
+    .-narrow #calls, .-short #calls { display: none; }
+    .-narrow #detail, .-short #detail { height: 9; }
+    .-narrow #left { width: 7fr; }
+    .-narrow #right { width: 4fr; min-width: 30; }
+    .-short #kpis, .-short .kpi { height: 6; }
+    .-short .kpi-spark, .-short .kpi-meter { display: none; }
     """
+    HORIZONTAL_BREAKPOINTS = [(0, "-narrow"), (130, "-wide")]
+    VERTICAL_BREAKPOINTS = [(0, "-short"), (36, "-tall")]
 
     BINDINGS = [
         Binding("q", "quit", "quit"),
-        Binding("p", "pause", "pause/resume"),
+        Binding("p", "pause", "pause"),
         Binding("f", "cycle_filter", "filter"),
+        Binding("s", "cycle_source", "source"),
         Binding("slash", "search", "search", key_display="/"),
         Binding("escape", "clear_search", "clear", show=False),
         Binding("plus,equals_sign", "speed(2)", "faster", key_display="+"),
@@ -201,29 +208,31 @@ class LogpackApp(App):
         Binding("t", "cycle_theme", "theme"),
     ]
 
-    def __init__(self, src: str, follow: bool = False, rate: float = 0, reset: bool = False,
-                 fresh: bool = False, ttl: str | None = None):
+    def __init__(self, feed, where: str, replay: ReplaySource | None = None):
         super().__init__()
-        self.src, self.follow, self.rate = src, follow, rate
-        self.reset_state, self.fresh = reset, fresh
-        self.ttl = ttl or (config.CACHE_TTL_STREAM if follow else config.CACHE_TTL_FILE)
-        self.paused = threading.Event()
-        self.stopping = threading.Event()
+        self.feed, self.where, self.replay = feed, where, replay
+        self.paused = False
+        self.bars = True
         self.filter_idx = 0
+        self.source = ""  # "" = all
         self.search = ""
-        self.snapshot: Snapshot | None = None
+        self.state: dict | None = None
+        self.rows: list[Row] = []
         self.order: list[int] = []
         self.selected: int | None = None
-        self._started: set[str] = set()
+        self._has_entries: set[str] = set()
+
+    def check_action(self, action: str, parameters: tuple) -> bool | None:
+        return self.replay is not None if action == "speed" else True
 
     # ---------------------------------------------------------- layout
     def compose(self) -> ComposeResult:
         with Horizontal(id="header"):
             yield Static(gradient(LOGO), id="logo")
             with Vertical(id="brand"):
-                yield Static(Text.assemble(("logs in", "bold"), ("  →  ", "dim"), ("patterns out", "bold"),
-                                           ("  →  ", "dim"), ("verdicts by Gemini", "bold")), id="brand-name")
-                yield Static(id="brand-sub")
+                yield Static(Text(self.where, style="bold"), id="brand-name")
+                yield Static(Text("connecting…", style="dim"), id="brand-sub")
+                yield Static(id="brand-llm")
             yield Static(id="status")
         with Horizontal(id="kpis"):
             yield KPI("COMPRESSION", "kpi-compress", sparkline=True)
@@ -247,121 +256,50 @@ class LogpackApp(App):
         table = self.query_one("#table", DataTable)
         table.add_column("SEV", key="sev", width=7)
         table.add_column("ACTION", key="action", width=9)
-        table.add_column("LINES", key="count", width=16)
+        self.bars = self.size.width >= 130  # in a small window the pattern needs the room more
+        table.add_column("LINES", key="count", width=16 if self.bars else 7)
+        table.add_column("SEEN", key="seen", width=8)
         table.add_column("PATTERN", key="pattern")
         self.query_one("#patterns-box").border_title = "PATTERNS"
         self.query_one("#alerts").border_title = "ALERTS & WATCH"
         self.query_one("#calls").border_title = "LLM CALLS"
         self.query_one("#detail").border_title = "DETAIL"
         self.query_one("#detail", Static).update(Text("Select a pattern to see why it got its verdict.", style="dim"))
-        mode = "following" if self.follow else (f"replay {self.rate:,.0f} lines/s" if self.rate else "full speed")
-        self.query_one("#brand-sub", Static).update(
-            Text.assemble(("source ", "dim"), (Path(self.src).name, "bold"), ("  ·  ", "dim"), (mode, ""),
-                          ("  ·  model ", "dim"), (config.MODEL, "bold"), ("  ·  cache TTL ", "dim"), (self.ttl, "")))
-        hint = Text("waiting for verdicts… new patterns are classified once they settle (~3s)", style="dim italic")
-        self.query_one("#alerts", RichLog).write(hint)
-        self.query_one("#calls", RichLog).write(Text("no LLM calls yet", style="dim italic"))
+        self._clear_logs()
         table.focus()
-        self.ingest()
+        self.poll()
 
-    # ---------------------------------------------------------- worker
-    @work(thread=True, exclusive=True, name="ingest")
-    def ingest(self) -> None:
-        call_lines: deque[str] = deque()
-        status = {"text": "starting"}
-        p = Pipeline(reset=self.reset_state, forget=self.fresh, ttl=self.ttl, log=call_lines.append)
-        p.on_classify = lambda n: (status.__setitem__("text", f"classifying {n}"), self._push(p, status, call_lines))
-        self._t0 = time.monotonic()
-        self._hist: deque[float] = deque([0.0] * 60, maxlen=60)
-        self._last = (time.monotonic(), 0)
-        self._alerted: set[str] = set()
-        self._fed = 0
-        next_push = next_tick = 0.0
-        error_backoff_until = 0.0
+    def _clear_logs(self) -> None:
+        self._has_entries.clear()
+        for log_id, hint in (("#alerts", "nothing to worry about yet"), ("#calls", "no LLM calls yet")):
+            log = self.query_one(log_id, RichLog)
+            log.clear()
+            log.write(Text(hint, style="dim italic"))
+
+    # ---------------------------------------------------------- polling (worker thread)
+    @work(thread=True, exclusive=True, name="poll")
+    def poll(self) -> None:
+        worker, seq, started = get_current_worker(), 0, None
+        while not worker.is_cancelled:
+            wait = POLL_SECONDS
+            if not self.paused or self.replay:
+                try:
+                    state = self.feed.state(seq)
+                    if started is not None and state["started"] != started:  # the server restarted: numbering too
+                        state = self.feed.state(0)
+                    fresh, started, seq = state["started"] != started, state["started"], state["seq"]
+                    self._to_ui(self.apply, state, fresh)
+                except ServerError as e:
+                    self._to_ui(self.show_disconnected, str(e))
+                    wait = RETRY_SECONDS
+            deadline = time.monotonic() + wait
+            while time.monotonic() < deadline and not worker.is_cancelled:
+                time.sleep(0.05)
+
+    def _to_ui(self, callback, *args) -> None:
         try:
-            with open(self.src, encoding="utf-8", errors="replace") as f:
-                status["text"] = "live"
-                while not self.stopping.is_set():
-                    if self.paused.is_set():
-                        status["text"] = "paused"
-                        time.sleep(0.1)
-                    else:
-                        status["text"] = "live"
-                        n = self._feed_some(p, f)
-                        if n == 0:  # end of file
-                            if not self.follow:
-                                break
-                            status["text"] = "following"
-                            time.sleep(0.2)
-                    now = time.monotonic()
-                    if now >= next_tick and now >= error_backoff_until:
-                        next_tick = now + 0.5
-                        try:
-                            p.tick()
-                        except Exception as e:  # network/API trouble: show it, keep ingesting, retry later
-                            call_lines.append(f"✗ {type(e).__name__}: {str(e)[:80]} (retry in 10s)")
-                            error_backoff_until = now + 10
-                        if status["text"].startswith("classifying"):
-                            status["text"] = "live"
-                    if now >= next_push:
-                        next_push = now + 0.25
-                        self._push(p, status, call_lines)
-            if not self.stopping.is_set():
-                status["text"] = "finishing"
-                self._push(p, status, call_lines)
-                p.close(final=True)
-                status["text"] = "done"
-                self._push(p, status, call_lines)
-            else:
-                p.close(final=False)
-        except Exception as e:
-            call_lines.append(f"✗ {type(e).__name__}: {e}")
-            status["text"] = "error"
-            self._push(p, status, call_lines)
-
-    def _feed_some(self, p: Pipeline, f) -> int:
-        """Feed up to one slice of lines; honours the replay rate. Returns lines read (0 at EOF)."""
-        rate = self.rate
-        budget = max(1, int(rate / 20)) if rate else 2000
-        n = 0
-        for _ in range(budget):
-            line = f.readline()
-            if not line:
-                break
-            p.feed(line)
-            n += 1
-        self._fed += n
-        if rate and n:
-            time.sleep(n / rate)
-        return n
-
-    def _push(self, p: Pipeline, status: dict, call_lines: deque) -> None:
-        now = time.monotonic()
-        t_last, n_last = self._last
-        lines = p.clusterer.lines
-        rate = (lines - n_last) / max(now - t_last, 1e-6)
-        if now - t_last >= 0.2:
-            self._last = (now, lines)
-            self._hist.append(rate)
-        rows, alerts = [], []
-        for cl in p.clusterer.clusters():
-            tpl = cl.get_template()
-            h = template_hash(tpl)
-            v = p.verdicts.get(h)
-            row = Row(cl.cluster_id, cl.size, tpl, *(v if v else (None, None, None, None)),
-                      first_ts=p.first_ts.get(cl.cluster_id), last_ts=p.last_ts.get(cl.cluster_id))
-            rows.append(row)
-            if v and v[2] in ("alert", "watch") and h not in self._alerted:
-                self._alerted.add(h)
-                alerts.append(row)
-        calls = []
-        while call_lines:
-            calls.append(call_lines.popleft())
-        snap = Snapshot(status["text"], lines, tuple(rows), Metrics.from_pipeline(p), rate, tuple(self._hist),
-                        tuple(calls), tuple(alerts), now - self._t0)
-        try:
-            self.call_from_thread(self.apply, snap)
-        except RuntimeError:  # app already closed
+            self.call_from_thread(callback, *args)
+        except RuntimeError:  # the app has already closed
             pass
 
     # ---------------------------------------------------------- UI update (UI thread)
@@ -369,30 +307,34 @@ class LogpackApp(App):
         """Current theme colour as a hex string (rich Text styles can't read $variables)."""
         return self.get_css_variables().get(name, "white")
 
-    def apply(self, s: Snapshot) -> None:
-        self.snapshot = s
-        m = s.metrics
-        self._update_status(s)
+    def apply(self, s: dict, fresh: bool = False) -> None:
+        """Show a new state. fresh: first state from this server run, so the feeds start over."""
+        if fresh:
+            self._clear_logs()
+        self.state = s
+        self.rows = [Row(**r) for r in s["rows"]]
+        m = Metrics(**s["metrics"])
+        self._update_header(s)
 
         compress = self.query_one("#kpi-compress", KPI)
         compress.set(f"{m.lines / max(m.patterns, 1):.0f}x", "",
                      Text.assemble((f"{human(m.lines)} lines", "bold"), (" → ", "dim"), (f"{m.patterns} patterns", "bold")))
-        compress.query_one(Sparkline).data = list(s.rate_hist)
-        compress.border_subtitle = f"{human(s.rate)} lines/s"
+        compress.query_one(Sparkline).data = s["rates"]
+        compress.border_subtitle = f"{human(s['rate'])} lines/s"
 
         tokens = self.query_one("#kpi-tokens", KPI)
+        about = "~" if m.calibrated else "very roughly "
         if m.prompt:
-            tokens.set(f"{m.token_reduction:.0f}x", "fewer",
-                       Text.assemble((human(m.prompt), "bold"), (" sent  vs  ", "dim"), (f"~{human(m.raw_tokens)}", "bold"),
-                                     (" raw", "dim")),
-                       Text("raw would not fit a 1M context", style="dim") if m.raw_tokens > 1_048_576 else Text(""))
+            tokens.set(ratio(m.token_reduction), "fewer",
+                       Text.assemble((human(m.prompt), "bold"), (" sent  vs  ", "dim"),
+                                     (f"{about}{human(m.raw_tokens)}", "bold"), (" raw", "dim")))
         else:
-            tokens.set("0", "sent", Text.assemble((f"~{human(m.raw_tokens)}", "bold"), (" raw tokens so far", "dim")))
+            tokens.set("0", "sent", Text.assemble((f"{about}{human(m.raw_tokens)}", "bold"), (" raw tokens so far", "dim")))
 
         cache = self.query_one("#kpi-cache", KPI)
         if not m.calls:  # a 0% hit rate would read as a failure; nothing has been sent yet
             cache.set("-", "", Text.assemble(("no LLM calls yet", "dim"), (" · ", "dim"),
-                                             (f"{m.served_from_store} verdicts from store", "bold")), meter(0, self.c("accent")))
+                                             (f"{m.served_from_store} verdicts reused", "bold")), meter(0, self.c("accent")))
         else:
             cache.set(f"{m.hit_rate * 100:.0f}", "% hit",
                       Text.assemble((human(m.cached), "bold"), (" / ", "dim"), (human(m.prompt), "bold"),
@@ -400,71 +342,90 @@ class LogpackApp(App):
                       meter(m.hit_rate, self.c("accent")))
 
         cost = self.query_one("#kpi-cost", KPI)
-        if m.cost:
-            cost.set(f"{m.cost_reduction:.0f}x", "cheaper",
+        if not m.priced:
+            cost.set("-", "", Text("no prices set in config.toml", style="dim"))
+        elif m.cost:
+            cost.set(ratio(m.cost_reduction), "cheaper",
                      Text.assemble((f"${m.cost:.4f}", "bold"), ("  vs  ", "dim"), (f"${m.cost_raw:.3f}", "bold"), (" raw", "dim")))
         else:
             cost.set("$0", "", Text.assemble(("vs ", "dim"), (f"${m.cost_raw:.3f}", "bold"), (" if sent raw", "dim")))
 
-        for log_id, entries, render in (("#calls", s.calls, self._call_text), ("#alerts", s.alerts, self._alert_text)):
+        for log_id, entries, render in (("#calls", s["calls"], self._call_text), ("#alerts", s["events"], self._event_text)):
             if entries:
                 log = self.query_one(log_id, RichLog)
-                if log_id not in self._started:  # drop the placeholder hint on the first real entry
-                    self._started.add(log_id)
+                if log_id not in self._has_entries:  # drop the placeholder hint on the first real entry
+                    self._has_entries.add(log_id)
                     log.clear()
                 for e in entries:
                     log.write(render(e))
-        self._refresh_table(s)
+        self._refresh_table()
 
-    def _update_status(self, s: Snapshot) -> None:
-        st = s.status
-        var, label = {
-            "live": ("accent", " ● LIVE "), "paused": ("warning", " ❚❚ PAUSED "), "done": ("success", " ✓ DONE "),
-            "following": ("accent", " ● FOLLOWING "), "error": ("error", " ✗ ERROR "),
-            "finishing": ("primary", " ⟳ FINISHING "),
-        }.get(st, ("primary", f" ⟳ {st.upper()} "))
-        mins, secs = divmod(int(s.elapsed), 60)
-        speed = "max" if not self.rate else f"{self.rate:,.0f}/s"
+    def show_disconnected(self, why: str) -> None:
+        self._set_status("error", "✗ DISCONNECTED", "retrying…")
+        self.query_one("#brand-llm", Static).update(Text(why, style=f"bold {self.c('error')}"))
+
+    def _set_status(self, var: str, label: str, below: str) -> None:
         self.query_one("#status", Static).update(Text.assemble(
-            (label, f"bold {self.c('background')} on {self.c(var)}"), "\n",
-            (f"{mins:02d}:{secs:02d} elapsed · speed {speed}", "dim")))
+            (f" {label} ", f"bold {self.c('background')} on {self.c(var)}"), "\n", (below, "dim")))
 
-    def _call_text(self, line: str) -> Text:
-        if line.startswith("✗"):
-            return Text(line, style=f"bold {SEVERITY['critical'][2]}")
-        parts = [p.strip() for p in line.split("|")]
-        try:
-            n = parts[0].split()[1]
-            batch = parts[2].split()[1]
-            hit = parts[4].split("(")[1].rstrip(")").strip()
-            secs = parts[6]
-        except IndexError:
-            return Text(line)
-        return Text.assemble((f"#{n:<3}", "bold"), (f"{batch:>2} new", ""), ("  ·  ", "dim"),
-                             (f"{hit} cached", "bold"), ("  ·  ", "dim"), (secs, "dim"))
+    def _update_header(self, s: dict) -> None:
+        if self.paused:
+            var, label = "warning", "❚❚ PAUSED"
+        else:
+            var, label = {"live": ("accent", "● LIVE"), "finishing": ("primary", "⟳ FINISHING"),
+                          "done": ("success", "✓ DONE"), "error": ("error", "✗ ERROR")}[s["status"]]
+        up = int(s["now"] - s["started"])
+        below = f"up {up // 86400}d {up // 3600 % 24:02d}:{up // 60 % 60:02d}:{up % 60:02d}"
+        if self.replay:
+            below += f" · speed {f'{self.replay.rate:,.0f}/s' if self.replay.rate else 'max'}"
+        self._set_status(var, label, below)
 
-    def _alert_text(self, r: Row) -> Text:
-        icon, label, colour, _ = SEVERITY.get(r.severity, ("?", "?", "white", 0))
-        ts = clock(r.first_ts) or time.strftime("%H:%M:%S")  # when it started, in log time
-        return Text.assemble((ts + " ", "dim"), (f"{icon} {label:<4} ", f"bold {colour}"),
-                             action_badge(r.action), (f" ×{r.count:<6,}", "dim"), (r.name or "", "bold"))
+        names = list(s["sources"])
+        shown = ", ".join(names[:4]) + (f" +{len(names) - 4} more" if len(names) > 4 else "")
+        self.query_one("#brand-sub", Static).update(Text.assemble(
+            (f"{len(names)} source{'s' * (len(names) != 1)} ", "dim"), (shown or "waiting for the first log line", ""),
+            *((("  ·  model ", "dim"), (s["model"], "bold")) if s["model"] else ())))
+        state, detail = s["llm"]["state"], s["llm"]["detail"]
+        colour = {"error": self.c("error"), "limited": self.c("warning"), "off": self.c("warning")}.get(state)
+        self.query_one("#brand-llm", Static).update(
+            Text(f"LLM: {detail}", style=f"bold {colour}") if colour else Text(detail, style="dim italic"))
+
+    def _call_text(self, c: dict) -> Text:
+        hit = c["cached"] / c["prompt"] if c["prompt"] else 0
+        return Text.assemble((f"#{c['n']:<3} ", "bold"), (f"{c['batch']:>2} new", ""), ("  ·  ", "dim"),
+                             (f"{hit:.0%} cached", "bold"), ("  ·  ", "dim"), (f"{c['secs']:.1f}s", "dim"))
+
+    def _event_text(self, e: dict) -> Text:
+        icon, label, colour, _ = SEVERITY.get(e["severity"], ("?", "?", "white", 0))
+        again = ("again: ", "bold italic") if e["kind"] == "back" else ("", "")
+        return Text.assemble(((clock(e["ts"]) or "") + " ", "dim"), (f"{icon} {label:<4} ", f"bold {colour}"),
+                             action_badge(e["action"]), "  ", again, (e["name"], "bold"),
+                             (f"  {', '.join(e['sources'][:3])}", "dim"))
 
     # ---------------------------------------------------------- table
-    def _visible(self, s: Snapshot) -> list[Row]:
-        f = FILTERS[self.filter_idx]
-        rows = [r for r in s.rows
+    def _count(self, r: Row) -> int:
+        return r.sources.get(self.source, 0) if self.source else r.count
+
+    def _visible(self) -> list[Row]:
+        f, now = FILTERS[self.filter_idx], self.state["now"]
+        rows = [r for r in self.rows
                 if (f == "all" or (f == "alert only" and r.action == "alert")
-                    or (f == "watch + alert" and r.action in ("alert", "watch")))
+                    or (f == "watch + alert" and r.action in ("alert", "watch"))
+                    or (f == FILTERS[3] and now - r.last_wall <= ACTIVE_SECONDS))
+                and (not self.source or self.source in r.sources)
                 and (not self.search or self.search in (r.template + " " + (r.name or "")).lower())]
         rank = lambda r: SEVERITY[r.severity][3] if r.severity in SEVERITY else -1
-        return sorted(rows, key=lambda r: (-rank(r), -r.count))
+        return sorted(rows, key=lambda r: (-rank(r), -self._count(r)))
 
-    def _refresh_table(self, s: Snapshot) -> None:
+    def _refresh_table(self) -> None:
+        if self.state is None:
+            return
         table = self.query_one("#table", DataTable)
-        rows = self._visible(s)
-        biggest = max((r.count for r in s.rows), default=1)
-        cells = {r.cid: (sev_badge(r.severity), action_badge(r.action), self._count_cell(r.count, biggest),
-                         self._pattern_cell(r)) for r in rows}
+        rows, now = self._visible(), self.state["now"]
+        biggest = max((self._count(r) for r in rows), default=1)
+        unclassified = {"off": "", "ok": "classifying… ", "busy": "classifying… "}.get(self.state["llm"]["state"], "waiting for the LLM… ")
+        cells = {r.cid: (sev_badge(r.severity), action_badge(r.action), self._count_cell(self._count(r), biggest),
+                         Text(age(now - r.last_wall), style="dim"), self._pattern_cell(r, unclassified)) for r in rows}
         order = [r.cid for r in rows]
         if order != self.order:  # membership or ranking changed: rebuild, keep the selection
             table.clear()
@@ -475,32 +436,37 @@ class LogpackApp(App):
                 table.move_cursor(row=order.index(self.selected), animate=False)
         else:
             for cid in order:
-                for col, val in zip(("sev", "action", "count", "pattern"), cells[cid]):
+                for col, val in zip(("sev", "action", "count", "seen", "pattern"), cells[cid]):
                     table.update_cell(str(cid), col, val)
-        counts = {k: sum(1 for r in s.rows if r.severity == k) for k in SEVERITY}
-        pending = sum(1 for r in s.rows if r.severity is None)
-        title = Text.assemble(("PATTERNS ", "bold"), (f"{len(s.rows)}", "bold"), ("   ", ""))
+        counts = self.state["severities"]
+        title = Text.assemble(("PATTERNS ", "bold"), (f"{sum(counts.values())}", "bold"), ("   ", ""))
         for k in ("critical", "high", "medium", "low"):
             icon, _, colour, _ = SEVERITY[k]
-            title.append(f"{icon} {counts[k]}  ", style=f"bold {colour}")
-        if pending:
-            title.append(f"⟳ {pending}", style="dim")
+            title.append(f"{icon} {counts.get(k, 0)}  ", style=f"bold {colour}")
+        if counts.get("pending"):
+            title.append(f"⟳ {counts['pending']}", style="dim")
         box = self.query_one("#patterns-box")
         box.border_title = title
-        box.border_subtitle = f"filter: {FILTERS[self.filter_idx]}" + (f" · search: {self.search}" if self.search else "")
+        box.border_subtitle = " · ".join(filter(None, (
+            f"filter: {FILTERS[self.filter_idx]}", self.source and f"source: {self.source}",
+            self.search and f"search: {self.search}",
+            self.state["hidden_rows"] and f"{self.state['hidden_rows']} quieter patterns not shown")))
         self._show_detail()
 
     def _count_cell(self, count: int, biggest: int) -> Text:
         frac = count / max(biggest, 1)  # magnitude vs the biggest pattern, one sequential hue
         bar = "▇" * max(1, round(frac * 7)) if count else ""
-        return Text.assemble((f"{count:>7,} ", "bold"), (f"{bar:<7}", self.c("primary")))
+        number = f"{count:,}" if count < 1e6 else human(count)
+        if not self.bars:
+            return Text(f"{number:>7}", style="bold")
+        return Text.assemble((f"{number:>7} ", "bold"), (f"{bar:<7}", self.c("primary")))
 
     @staticmethod
-    def _pattern_cell(r: Row) -> Text:
+    def _pattern_cell(r: Row, unclassified: str) -> Text:
         tpl = r.template if len(r.template) <= 140 else r.template[:139] + "…"
         if r.name:
             return Text.assemble((r.name, "bold"), ("   ", ""), (tpl, "dim"))
-        return Text.assemble(("classifying… ", "italic dim"), (tpl, "dim"))
+        return Text.assemble((unclassified, "italic dim"), (tpl, "dim"))
 
     def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
         if event.cursor_row != self.query_one("#table", DataTable).cursor_row:
@@ -510,16 +476,16 @@ class LogpackApp(App):
             self._show_detail()
 
     def _show_detail(self) -> None:
-        s = self.snapshot
-        row = next((r for r in s.rows if r.cid == self.selected), None) if s else None
+        row = next((r for r in self.rows if r.cid == self.selected), None)
         if row is None:
             return
-        share = row.count / max(s.lines, 1)
-        text = Text.assemble((row.name or "classifying…", "bold"), "\n", sev_badge(row.severity), "   ",
+        share = row.count / max(self.state["metrics"]["lines"], 1)
+        text = Text.assemble((row.name or "not classified yet", "bold"), "\n", sev_badge(row.severity), "   ",
                              action_badge(row.action), (f"   {row.count:,} lines · {share:.1%}", "dim"), "\n")
-        if row.first_ts:
-            text.append(f"first seen {clock(row.first_ts)} · last seen {clock(row.last_ts)}\n", style="dim")
-        text.append("\n")
+        text.append(f"first {clock(row.first_ts) or row.first_ts} · last {clock(row.last_ts) or row.last_ts} log time\n", style="dim")
+        busiest = sorted(row.sources.items(), key=lambda kv: -kv[1])
+        text.append("from " + ", ".join(f"{name} {n:,}" for name, n in busiest[:3])
+                    + (f" +{len(busiest) - 3} more" if len(busiest) > 3 else "") + "\n\n", style="dim")
         if row.reason:
             text.append(row.reason + "\n\n")
         text.append(row.template, style="dim")
@@ -527,18 +493,25 @@ class LogpackApp(App):
 
     # ---------------------------------------------------------- actions
     def action_pause(self) -> None:
-        if self.paused.is_set():
-            self.paused.clear()
-            self.notify("resumed", timeout=1.5)
+        self.paused = not self.paused
+        if self.replay:
+            (self.replay.paused.set if self.paused else self.replay.paused.clear)()
+            self.notify("replay paused" if self.paused else "resumed", timeout=1.5)
         else:
-            self.paused.set()
-            self.notify("paused: ingest stopped, dashboard still live", timeout=2)
+            self.notify("display frozen, the server keeps going" if self.paused else "resumed", timeout=2)
+        if self.state:
+            self._update_header(self.state)
 
     def action_cycle_filter(self) -> None:
         self.filter_idx = (self.filter_idx + 1) % len(FILTERS)
         self.notify(f"filter: {FILTERS[self.filter_idx]}", timeout=1.5)
-        if self.snapshot:
-            self._refresh_table(self.snapshot)
+        self._refresh_table()
+
+    def action_cycle_source(self) -> None:
+        names = ["", *(self.state["sources"] if self.state else ())]
+        self.source = names[(names.index(self.source) + 1) % len(names)] if self.source in names else ""
+        self.notify(f"source: {self.source or 'all'}", timeout=1.5)
+        self._refresh_table()
 
     def action_search(self) -> None:
         box = self.query_one("#search", Input)
@@ -553,29 +526,18 @@ class LogpackApp(App):
 
     def on_input_changed(self, event: Input.Changed) -> None:
         self.search = event.value.strip().lower()
-        if self.snapshot:
-            self._refresh_table(self.snapshot)
+        self._refresh_table()
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         self.query_one("#table", DataTable).focus()
 
     def action_speed(self, factor: float) -> None:
-        if self.follow:
-            self.notify("speed applies to replay mode (--rate)", timeout=2)
-            return
-        self.rate = 250 if not self.rate and factor < 1 else (self.rate * factor if self.rate else 0)
-        self.rate = min(max(self.rate, 0), 200_000)
-        self.notify(f"speed: {'max' if not self.rate else f'{self.rate:,.0f} lines/s'}", timeout=1.5)
+        rate = self.replay.rate
+        rate = 250 if not rate and factor < 1 else rate * factor
+        self.replay.rate = min(rate, 200_000)
+        self.notify(f"speed: {f'{self.replay.rate:,.0f} lines/s' if self.replay.rate else 'max'}", timeout=1.5)
 
     def action_cycle_theme(self) -> None:
         i = DARK_THEMES.index(self.theme) if self.theme in DARK_THEMES else -1
         self.theme = DARK_THEMES[(i + 1) % len(DARK_THEMES)]
         self.notify(f"theme: {self.theme}", timeout=1.5)
-
-    async def action_quit(self) -> None:
-        self.stopping.set()
-        self.exit()
-
-
-def run(src: str, **kwargs) -> None:
-    LogpackApp(src, **kwargs).run()

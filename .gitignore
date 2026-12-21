@@ -7,3 +7,6 @@ __pycache__/
 
 # example logs are meant to ship with the repo
 !examples/*.log
+
+dist/
+.pytest_cache/
