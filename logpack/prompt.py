@@ -29,6 +29,10 @@ Variable parts have been masked:
 - <SECRET> a redacted credential  - <LONG> a very long value
 - <*> a value that varied across lines and matched no specific mask (paths, names, methods, codes)
 HTTP status codes are kept literally (for example 200, 404, 503) because they carry meaning.
+Access log lines (nginx, Apache, HAProxy, Caddy, Traefik...) have no level, so logpack puts a word for the
+status class in front. Trust that word, whatever level, client or user agent follows it:
+- HTTP_OK 2xx, HTTP_REDIRECT 3xx, HTTP_INFO 1xx   - HTTP_CLIENT_ERROR 4xx, the request was at fault
+- HTTP_SERVER_ERROR 5xx, the server failed to answer a customer
 
 ## Severity: how bad is it if this template is occurring?
 - low: routine operation. Health checks, cache hits and misses, successful requests, normal job
@@ -81,6 +85,10 @@ Template: ERROR [worker] Job <UUID> failed permanently: template <*> not found
 -> {"name": "Job permanently failed", "severity": "high", "action": "alert", "reason": "Work is being lost and will not retry; likely a deploy or config error."}
 Template: ERROR [api-gateway] <*> <*> 500 <DUR> client=<IP>
 -> {"name": "Gateway 500 errors", "severity": "critical", "action": "alert", "reason": "Customers are receiving server errors."}
+Template: HTTP_SERVER_ERROR <IP> - - [<*>] "GET <*> HTTP/<FLOAT>" <NUM> <NUM> "-" "<*>"
+-> {"name": "HTTP 5xx responses", "severity": "critical", "action": "alert", "reason": "The server is failing requests from customers."}
+Template: HTTP_CLIENT_ERROR <IP> - - [<*>] "GET <*> HTTP/<FLOAT>" <NUM> <NUM> "-" "<*>"
+-> {"name": "HTTP 4xx responses", "severity": "medium", "action": "watch", "reason": "Broken links, scanners or a client bug; only a rise matters."}
 Template: ERROR [db-pool] Connection refused to db <IP>:<NUM> after <DUR>
 -> {"name": "DB connection refused", "severity": "critical", "action": "alert", "reason": "The primary database is unreachable, so dependent services will fail."}
 Template: INFO [db-pool] Connection to db <IP>:<NUM> restored after <DUR>

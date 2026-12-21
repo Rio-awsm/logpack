@@ -8,6 +8,7 @@ services:
       # Local only. Before opening these to a network, set LOGPACK_TOKEN and put TLS in front.
       - "127.0.0.1:7575:7575"
       - "127.0.0.1:5514:5514/udp"
+      - "127.0.0.1:5514:5514/tcp"
     environment:
       LOGPACK_BASE_URL:
       LOGPACK_API_KEY:

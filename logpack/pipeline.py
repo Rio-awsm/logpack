@@ -13,7 +13,7 @@ from pathlib import Path
 from openai import APIStatusError
 
 from logpack import config, llm
-from logpack.cluster import Clusterer
+from logpack.cluster import CONTINUATION, Clusterer, is_urgent
 from logpack.metrics import Metrics, Totals
 from logpack.prompt import PromptBuilder
 from logpack.store import Pattern, Store, now_iso, template_hash
@@ -59,13 +59,22 @@ class _Request(threading.Thread):
             self.error = e
 
 
+def _error_text(body) -> str | None:
+    """The message inside an error body: {"message"}, {"error": {"message"}} or a list of those."""
+    while isinstance(body, list) and body:
+        body = body[0]
+    if isinstance(body, dict):
+        inner = body.get("error")
+        return _error_text(inner) if isinstance(inner, (dict, list)) else body.get("message") or inner
+    return None
+
+
 def describe_error(e: Exception) -> str:
     """One line a person can act on, for an LLM request that failed."""
     if isinstance(e, APIStatusError):
         hint = {401: "check the API key", 403: "the key may not use this model", 404: "check the base URL and model name",
                 429: "rate limited or out of quota"}.get(e.status_code, "")
-        body = e.body.get("message") if isinstance(e.body, dict) else None
-        text = " ".join(str(body or e.message).split())[:200]
+        text = " ".join(str(_error_text(e.body) or e.message).split())[:300]
         return f"HTTP {e.status_code}{f' ({hint})' if hint else ''}: {text}"
     return f"{type(e).__name__}: {' '.join(str(e).split())[:200]}"
 
@@ -113,12 +122,14 @@ class Pipeline:
         return self.verdicts.get(template_hash(self.templates[cid]))
 
     def feed(self, raw: str, source: str = "", ts: str | None = None) -> tuple[int, float] | None:
-        """Mine one line. Returns (cluster_id, when the pattern was last seen before), or None if blank."""
+        """Mine one line. Returns (cluster_id, when the pattern was last seen before), or None if it has no pattern."""
         r = self.clusterer.add(raw)
         if r is None:
             return None
         self.totals.lines += 1
         self.totals.raw_chars += len(raw)
+        if r is CONTINUATION:  # part of the message before it; a pattern per stack frame would only cost calls
+            return None
         cid, ts, wall = r["cluster_id"], r["ts"] or ts or now_iso(), time.time()
         p = self.patterns.get(cid)
         if p is None:
@@ -175,7 +186,8 @@ class Pipeline:
         if now < self._retry_at or not self.pending or self._over_budget():
             return
         items = []
-        for cid, since in sorted(self.pending.items()):
+        # errors first: right after connecting to a busy service hundreds of patterns wait at once
+        for cid, since in sorted(self.pending.items(), key=lambda item: (not is_urgent(self.templates[item[0]]), item[0])):
             if not final and now - since < config.BATCH_SECONDS:
                 continue
             tpl = self.clusterer.template(cid)

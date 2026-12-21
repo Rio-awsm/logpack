@@ -39,7 +39,8 @@ def cmd_init(args) -> int:
     console, path = _console(), config.config_path()
     s = config.load()
     given = {("llm", "base_url"): args.base_url, ("llm", "api_key"): args.api_key, ("llm", "model"): args.model,
-             ("sources", "files"): args.file, ("sources", "docker"): args.docker, ("sources", "syslog_port"): args.syslog_port}
+             ("sources", "files"): args.file, ("sources", "docker"): args.docker, ("sources", "journald"): args.journald,
+             ("sources", "syslog_port"): args.syslog_port}
     for (section, key), value in given.items():
         if value is not None:
             setattr(getattr(s, section), key, value)
@@ -85,7 +86,7 @@ def cmd_serve(args) -> int:
     from logpack.engine import Engine
     from logpack.pipeline import Pipeline
     from logpack.server import LogpackServer
-    from logpack.sources import DockerSource, FileSource, SyslogSource
+    from logpack.sources import DockerSource, FileSource, JournalSource, SyslogSource
 
     tty = sys.stderr.isatty()
     logging.basicConfig(level=logging.INFO, format="%(message)s" if tty else "%(asctime)s %(levelname)s %(message)s",
@@ -98,6 +99,7 @@ def cmd_serve(args) -> int:
     s.server.port = args.port or s.server.port
     s.sources.files += args.file or []
     s.sources.docker += args.docker or []
+    s.sources.journald += args.journald or []
     s.sources.syslog_port = args.syslog_port if args.syslog_port is not None else s.sources.syslog_port
     if not s.llm.ready:
         log.warning("no LLM configured (run `logpack init`): patterns will be grouped but not classified")
@@ -112,15 +114,17 @@ def cmd_serve(args) -> int:
             sources.append(FileSource(s.sources.files, pipeline.offsets, s.sources.backfill_mb))
         if s.sources.docker:
             sources.append(DockerSource(s.sources.docker, pipeline.offsets))
+        if s.sources.journald:
+            sources.append(JournalSource(s.sources.journald, pipeline.offsets))
         if s.sources.syslog_port:
             sources.append(SyslogSource(s.server.host, s.sources.syslog_port))
         engine = Engine(pipeline, sources)
         runner = await LogpackServer(engine, s).start()  # the port check, before any log is read
         engine.start()
         log.info("dashboard   %s   or: logpack dash", s.url if s.server.web else "logpack dash (browser view is off)")
-        log.info("send logs   POST %s/ingest?source=NAME", s.url)
+        log.info("send logs   %s/ingest?source=NAME, or point Loki, OTLP or Elasticsearch clients here", s.url)
         if s.sources.syslog_port:
-            log.info("syslog      udp://%s:%d", s.server.host, s.sources.syslog_port)
+            log.info("syslog      %s:%d, UDP and TCP", s.server.host, s.sources.syslog_port)
         stop = asyncio.Event()
         for sig in (signal.SIGINT, signal.SIGTERM):
             try:
@@ -288,7 +292,8 @@ def main(argv: list[str] | None = None) -> int:
     def sources(p):
         p.add_argument("--file", action="append", metavar="PATH", help="log file or glob, optionally name=path; repeatable")
         p.add_argument("--docker", action="append", metavar="NAME", help="container name or glob, * for all; repeatable")
-        p.add_argument("--syslog-port", type=int, metavar="PORT", help="accept syslog on this UDP port")
+        p.add_argument("--journald", action="append", metavar="UNIT", help="systemd unit, * for the whole journal; repeatable")
+        p.add_argument("--syslog-port", type=int, metavar="PORT", help="accept syslog on this port, UDP and TCP")
 
     p = command("init", cmd_init, "connect an AI endpoint and choose log sources")
     p.add_argument("--base-url", help="OpenAI-compatible endpoint, e.g. https://api.openai.com/v1")

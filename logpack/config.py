@@ -71,7 +71,8 @@ class ServerSettings:
 class SourceSettings:
     files: list[str] = field(default_factory=list)  # paths or globs, optionally "name=path"
     docker: list[str] = field(default_factory=list)  # container name globs, "!glob" excludes
-    syslog_port: int = 0  # 0 = off
+    journald: list[str] = field(default_factory=list)  # systemd units, "*" for the whole journal
+    syslog_port: int = 0  # UDP and TCP, 0 = off
     backfill_mb: float = 10.0  # how much of an existing file to read the first time it is seen
 
 
@@ -114,12 +115,13 @@ ENV = {
     "LOGPACK_WEB": ("server", "web"),
     "LOGPACK_FILES": ("sources", "files"),
     "LOGPACK_DOCKER": ("sources", "docker"),
+    "LOGPACK_JOURNALD": ("sources", "journald"),
     "LOGPACK_SYSLOG_PORT": ("sources", "syslog_port"),
     "LOGPACK_BACKFILL_MB": ("sources", "backfill_mb"),
 }
 KINDS = {"timeout": float, "max_calls_per_hour": int, "price_input": float, "price_cached": float,
          "price_output": float, "price_cache_storage_hour": float, "port": int, "web": bool,
-         "files": list, "docker": list, "syslog_port": int, "backfill_mb": float}
+         "files": list, "docker": list, "journald": list, "syslog_port": int, "backfill_mb": float}
 
 
 def _coerce(key: str, value, where: str):
@@ -179,6 +181,7 @@ def save(s: Settings, path: Path | None = None) -> Path:
     notes = {"price_input": "# USD per 1M tokens, optional: turns on the cost tile",
              "token": "# set a token before listening on anything other than 127.0.0.1",
              "files": '# paths or globs, optionally named: "api=/var/log/api/*.log"',
+             "journald": '# systemd units, ["*"] for the whole journal',
              "docker": '# container name globs, "!name" excludes'}
     for section in ("llm", "server", "sources"):
         out.append(f"[{section}]")

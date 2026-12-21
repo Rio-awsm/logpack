@@ -1,9 +1,12 @@
 # Exact versions logpack is tested with (what the Docker image installs).
 # The supported ranges are in pyproject.toml; keep the two lists in step.
 aiohttp==3.14.5
+cramjam==2.15.1
 drain3==0.9.11
 openai==3.28.0
+opentelemetry-proto==1.46.2
 platformdirs==4.12.4
+protobuf==7.37.1
 pydantic==2.14.0
 rich==15.0.0
 textual==8.2.8

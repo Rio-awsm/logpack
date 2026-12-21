@@ -5,6 +5,7 @@ import gzip
 import logging
 import socket
 import threading
+import time
 
 import aiohttp
 import pytest
@@ -15,7 +16,8 @@ from logpack import config, llm
 from logpack.client import RemoteFeed, Sender, ServerError, request
 from logpack.engine import Engine
 from logpack.pipeline import Pipeline
-from logpack.server import LogpackServer, parse_body
+from logpack.ingest import parse_body
+from logpack.server import LogpackServer
 
 
 class Running:
@@ -102,6 +104,35 @@ def test_parse_body(body, source, want):
     assert {b.source: b.lines for b in parse_body(body, source)} == want
 
 
+def test_shipper_endpoints_and_metrics(start):
+    srv = start(token="s3cret")
+    auth = {"Authorization": "Bearer s3cret"}
+
+    async def go():
+        async with aiohttp.ClientSession(headers=auth) as s:
+            async def call(method, path, **kw):
+                async with s.request(method, srv.url + path, **kw) as r:
+                    return r.status, await r.text(), r.headers
+            loki = {"streams": [{"stream": {"app": "a"}, "values": [["1", "ERROR x"]]}]}
+            otlp = {"resourceLogs": [{"scopeLogs": [{"logRecords": [{"body": {"stringValue": "y"}}]}]}]}
+            bulk = b'{"index":{}}\n{"message":"z"}\n'
+            return [await call("POST", "/loki/api/v1/push", json=loki), await call("POST", "/v1/logs", json=otlp),
+                    await call("GET", "/elasticsearch/"), await call("POST", "/elasticsearch/_bulk", data=bulk),
+                    await call("POST", "/elasticsearch/logs-x/_bulk", data=bulk),
+                    await call("POST", "/loki/api/v1/push", data=b"junk"), await call("POST", "/v1/logs", data=b"\xff"),
+                    await call("POST", "/elasticsearch/_bulk", data=b"junk")]
+    replies = asyncio.run(go())
+    assert [r[0] for r in replies] == [204, 200, 200, 200, 200, 400, 400, 400]
+    assert replies[1][1] == "{}" and replies[2][2]["X-Elastic-Product"] == "Elasticsearch" and '"errors": false' in replies[3][1]
+    wait_for(lambda: srv.state()["sources"] == {"a": 1, "otlp": 1, "elastic": 2})
+
+    async def scrape(headers):
+        async with aiohttp.ClientSession() as s, s.get(srv.url + "/metrics", headers=headers) as r:
+            return r.status, await r.text()
+    status, text = asyncio.run(scrape(auth))
+    assert status == 200 and "4" in text and asyncio.run(scrape({}))[0] == 401
+
+
 def test_token_guards_everything_but_health(start):
     srv = start(token="s3cret")
     with pytest.raises(ServerError, match="token"):
@@ -146,6 +177,25 @@ def test_dashboard_in_the_browser(start):
     assert f"ws://127.0.0.1:{srv.settings.server.port}/ws" in page and refused == 403
 
 
+def test_stopping_does_not_wait_for_open_dashboards(start):
+    srv = start()
+
+    async def go():
+        async with aiohttp.ClientSession() as s, s.ws_connect(srv.url + "/ws?width=100&height=30") as ws:
+            screen = b""
+            async with asyncio.timeout(40):
+                while b"LIVE" not in screen:
+                    screen += (await ws.receive()).data or b""
+            t0 = time.monotonic()
+            await asyncio.gather(asyncio.to_thread(srv.call, srv.runner.cleanup()), drain(ws))
+            return time.monotonic() - t0
+
+    async def drain(ws):
+        async for _ in ws:
+            pass
+    assert asyncio.run(go()) < 9
+
+
 def test_python_handler(start):
     srv = start()
     handler = logpack.LogpackHandler(srv.url, source="billing")
@@ -182,8 +232,7 @@ def test_port_in_use_is_explained(start):
 
 def test_health_reports_a_dead_engine(start):
     srv = start()
-    srv.engine.p.feed = lambda *a: 1 / 0
-    post(f"{srv.url}/ingest", b"x")
+    srv.engine.p.tick = lambda *a: 1 / 0
     wait_for(lambda: srv.engine.failed)
 
     async def go():

@@ -1,0 +1,141 @@
+# logpack for a Kubernetes cluster: the server, and Fluent Bit on every node to send it the logs of all pods.
+#
+#   docker build -t REGISTRY/logpack . && docker push REGISTRY/logpack      (then set `image:` below)
+#   kubectl create namespace logpack
+#   kubectl -n logpack create secret generic logpack --from-env-file=.env   (LOGPACK_TOKEN must be set)
+#   kubectl apply -f deploy/kubernetes.yaml
+#   kubectl -n logpack port-forward svc/logpack 7575                        (then open http://127.0.0.1:7575)
+#
+# No cluster role is needed: namespace and container are read from the log file names.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: logpack-data
+  namespace: logpack
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: logpack
+  namespace: logpack
+spec:
+  replicas: 1  # one server owns the data; more replicas would not work
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: {app: logpack}
+  template:
+    metadata:
+      labels: {app: logpack}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false  # Kubernetes would set LOGPACK_PORT=tcp://... for the service below
+      containers:
+        - name: logpack
+          image: logpack:latest
+          imagePullPolicy: IfNotPresent
+          envFrom:
+            - secretRef:
+                name: logpack
+          ports:
+            - containerPort: 7575
+          readinessProbe:
+            httpGet: {path: /healthz, port: 7575}
+          livenessProbe:
+            httpGet: {path: /healthz, port: 7575}
+            initialDelaySeconds: 20
+          resources:
+            requests: {cpu: 100m, memory: 256Mi}
+            limits: {memory: 1Gi}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: logpack-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: logpack
+  namespace: logpack
+spec:
+  selector: {app: logpack}
+  ports:
+    - port: 7575
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: logpack-fluent-bit
+  namespace: logpack
+data:
+  fluent-bit.yaml: |
+    service:
+      flush: 1
+    pipeline:
+      inputs:
+        - name: tail
+          path: /var/log/containers/*.log
+          exclude_path: /var/log/containers/*_logpack_*.log
+          path_key: file
+          multiline.parser: docker, cri
+          db: /state/tail.db
+          mem_buf_limit: 20MB
+          refresh_interval: 5
+      outputs:
+        - name: http
+          match: '*'
+          host: logpack
+          port: 7575
+          uri: /ingest
+          format: json_lines
+          header: Authorization Bearer ${LOGPACK_TOKEN}
+          retry_limit: no_limits
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: logpack-fluent-bit
+  namespace: logpack
+spec:
+  selector:
+    matchLabels: {app: logpack-fluent-bit}
+  template:
+    metadata:
+      labels: {app: logpack-fluent-bit}
+    spec:
+      automountServiceAccountToken: false
+      tolerations:
+        - operator: Exists  # control-plane nodes too
+      containers:
+        - name: fluent-bit
+          image: fluent/fluent-bit:latest
+          command: [/fluent-bit/bin/fluent-bit, -c, /config/fluent-bit.yaml]
+          env:
+            - name: LOGPACK_TOKEN
+              valueFrom:
+                secretKeyRef: {name: logpack, key: LOGPACK_TOKEN}
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {memory: 256Mi}
+          volumeMounts:
+            - {name: config, mountPath: /config}
+            - {name: state, mountPath: /state}
+            - {name: varlog, mountPath: /var/log, readOnly: true}
+            - {name: docker, mountPath: /var/lib/docker/containers, readOnly: true}
+      volumes:
+        - name: config
+          configMap: {name: logpack-fluent-bit}
+        - name: state
+          hostPath: {path: /var/lib/logpack-fluent-bit, type: DirectoryOrCreate}
+        - name: varlog
+          hostPath: {path: /var/log}
+        - name: docker  # where the log files really are on nodes that run Docker
+          hostPath: {path: /var/lib/docker/containers, type: DirectoryOrCreate}

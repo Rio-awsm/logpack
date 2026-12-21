@@ -7,9 +7,9 @@ each new pattern **once**: what is it, how bad is it, does a human need to look?
 terminal dashboard, from any terminal or browser.
 
 - **Any OpenAI-compatible endpoint.** OpenAI, OpenRouter, Groq, Gemini, LiteLLM, vLLM, Ollama: a URL, a key, a model name.
-- **Plugs into what is already running.** Log files, Docker containers, syslog (nginx, rsyslog), HTTP (Fluent Bit,
-  Vector, curl), pipes, or a Python logging handler.
-- **Cheap.** The model sees patterns, not lines. A 50,000-line sample log became 35 patterns and 2 model calls.
+- **Plugs into what is already running.** Files, Docker, Kubernetes, journald, syslog, and the shippers you may already
+  have: Fluent Bit, Fluentd, Vector, Filebeat, Grafana Alloy, OpenTelemetry.
+- **Cheap.** The model sees patterns, not lines. A 50,000-line sample log became 36 patterns and 2 model calls.
 - **Always on.** Survives restarts, log rotation and an unreachable model. Dashboards attach and detach freely.
 
 ## Quick start
@@ -43,57 +43,154 @@ If the model runs on the host itself (Ollama), use `http://host.docker.internal:
 |---|---|
 | Log files | `logpack serve --file "/var/log/nginx/*.log" --file "api=/srv/api/logs/*.log"` |
 | Docker containers | `logpack serve --docker "*"`, or by name: `--docker api --docker "web-*"`, `--docker "!noisy"` |
+| Kubernetes | [deploy/kubernetes.yaml](deploy/kubernetes.yaml): the server, and Fluent Bit on every node |
+| systemd services | `logpack serve --journald "*"`, or by unit: `--journald nginx --journald api` |
+| Anything that speaks syslog | `logpack serve --syslog-port 5514` (UDP and TCP), see below |
 | Any program | `your-app 2>&1 \| logpack ship --source your-app` |
+| Python | `logpack.LogpackHandler`, see below |
+| A log shipper | Point it here, see below |
 | Anything with HTTP | `curl --data-binary @app.log "http://127.0.0.1:7575/ingest?source=app"` |
 
-`logpack init` stores files, containers and the syslog port in the config, so plain `logpack serve` picks them up.
+`logpack init` stores files, containers, units and the syslog port in the config, so plain `logpack serve` picks them up.
 
-**nginx**, without touching its log files (start with `logpack serve --syslog-port 5514`):
+Lines may be plain text, JSON or logfmt. The usual formats of nginx, Apache, Caddy, Traefik, HAProxy, PostgreSQL, MySQL,
+MariaDB, MongoDB, Redis, RabbitMQ, Kafka, Grafana and Prometheus were checked with the real programs. Other formats work
+too; at worst an unknown timestamp style splits a message into a few patterns.
+
+### Log shippers
+
+All of these talk to the one port. Replace `logpack` with your host, and leave the token out if you have not set one.
+
+| Shipper | Address | Protocol |
+|---|---|---|
+| Grafana Alloy, Promtail, Fluent Bit `loki`, Vector `loki` | `http://logpack:7575/loki/api/v1/push` | Loki |
+| OpenTelemetry Collector and SDKs, Fluent Bit `opentelemetry` | `http://logpack:7575` (`/v1/logs`) | OTLP over HTTP, not gRPC |
+| Filebeat, Fluent Bit `es`, Vector `elasticsearch` | `http://logpack:7575/elasticsearch` | Elasticsearch bulk |
+| Fluent Bit `http`, Fluentd `http`, Vector `http` | `http://logpack:7575/ingest` | JSON lines or array |
+
+<details><summary><b>Grafana Alloy</b></summary>
+
+```alloy
+loki.write "logpack" {
+  endpoint {
+    url          = "http://logpack:7575/loki/api/v1/push"
+    bearer_token = "TOKEN"
+  }
+}
+```
+</details>
+
+<details><summary><b>OpenTelemetry Collector</b></summary>
+
+```yaml
+exporters:
+  otlp_http:
+    endpoint: http://logpack:7575
+    headers: { Authorization: "Bearer TOKEN" }
+service:
+  pipelines:
+    logs: { receivers: [your_receiver], exporters: [otlp_http] }
+```
+</details>
+
+<details><summary><b>Filebeat</b></summary>
+
+```yaml
+output.elasticsearch:
+  hosts: ["http://logpack:7575"]
+  path: /elasticsearch
+  username: logpack   # any name; the token is the password
+  password: TOKEN
+setup.ilm.enabled: false
+setup.template.enabled: false
+```
+</details>
+
+<details><summary><b>Fluent Bit</b></summary>
+
+```yaml
+pipeline:
+  outputs:
+    - name: http
+      match: '*'
+      host: logpack
+      port: 7575
+      uri: /ingest
+      format: json_lines
+      header: Authorization Bearer TOKEN
+```
+</details>
+
+<details><summary><b>Fluentd</b></summary>
+
+```
+<match **>
+  @type http
+  endpoint http://logpack:7575/ingest
+  headers {"Authorization":"Bearer TOKEN"}
+  json_array true
+  <format>
+    @type json
+  </format>
+</match>
+```
+</details>
+
+<details><summary><b>Vector</b></summary>
+
+```yaml
+sinks:
+  logpack:
+    type: http
+    inputs: [your_source]
+    uri: http://logpack:7575/ingest
+    framing: { method: newline_delimited }
+    encoding: { codec: json }
+    auth: { strategy: bearer, token: TOKEN }
+```
+</details>
+
+The service name comes from what the shipper sends (`service.name`, `container_name`, `kubernetes.container_name`, the
+`service_name` or `container` label, the file name). For `/ingest`, `?source=NAME` sets it by hand.
+
+### Syslog
+
+nginx, without touching its log files:
 
 ```nginx
 access_log syslog:server=127.0.0.1:5514,tag=nginx combined;
 error_log  syslog:server=127.0.0.1:5514,tag=nginx warn;
 ```
 
-**One Docker container**, without giving logpack access to Docker:
+HAProxy: `log 127.0.0.1:5514 local0`. rsyslog, everything the machine logs: `*.* @@127.0.0.1:5514`.
+One Docker container, without giving logpack access to Docker:
 
 ```sh
 docker run --log-driver syslog --log-opt syslog-address=udp://127.0.0.1:5514 --log-opt tag="{{.Name}}" your-image
 ```
 
-**Python**, no extra process. It sends in the background and never blocks or breaks your app:
+With `tcp://` Docker refuses to start the container while logpack is down; with `udp://` it does not care.
+
+### Python
+
+No extra process. It sends in the background and never blocks or breaks your app:
 
 ```python
 import logging, logpack
 logging.getLogger().addHandler(logpack.LogpackHandler("http://127.0.0.1:7575", source="checkout-api"))
 ```
 
-**Fluent Bit**
+### Prometheus and Grafana
 
-```ini
-[OUTPUT]
-  Name    http
-  Match   *
-  Host    127.0.0.1
-  Port    7575
-  Uri     /ingest
-  Format  json_lines
-```
-
-**Vector**
+`/metrics` has lines per source, patterns and lines by severity, and model usage. An alert rule on
+`logpack_patterns{severity="critical"}` is also the way to get notified, since logpack itself sends no notifications.
 
 ```yaml
-sinks:
-  logpack:
-    type: http
-    inputs: ["your_source"]
-    uri: "http://127.0.0.1:7575/ingest"
-    method: post
-    framing: { method: newline_delimited }
-    encoding: { codec: json }
+scrape_configs:
+  - job_name: logpack
+    authorization: { credentials: TOKEN }
+    static_configs: [{ targets: ["logpack:7575"] }]
 ```
-
-JSON records can name their own source through `service`, `container_name` or `kubernetes.container_name`.
 
 ## Commands
 
@@ -128,6 +225,7 @@ need no file.
 | `server.token` | `LOGPACK_TOKEN` | none |
 | `server.web` | `LOGPACK_WEB` | `true`, the browser dashboard |
 | `sources.files`, `docker` | `LOGPACK_FILES`, `LOGPACK_DOCKER` (comma separated) | none |
+| `sources.journald` | `LOGPACK_JOURNALD` (comma separated units, `*` for all) | none |
 | `sources.syslog_port` | `LOGPACK_SYSLOG_PORT` | `0`, off |
 | `sources.backfill_mb` | `LOGPACK_BACKFILL_MB` | `10`, how much of an existing file to read at first |
 | `data_dir` | `LOGPACK_DATA_DIR` | your user data directory |
@@ -158,9 +256,11 @@ WantedBy=multi-user.target
   bearer tokens, passwords in URLs) are redacted before anything is stored or sent. This is pattern matching, not a
   guarantee: a new message is sent with its remaining words, for example a user name. For strict requirements, use a
   local model.
+- **Free API tiers may train on what you send.** Google's free Gemini tier says so in its pricing table; its paid tier
+  does not. Check your provider before connecting production logs.
 - **The server listens on 127.0.0.1 only.** To open it up, set `server.token` and put a TLS reverse proxy in front.
   Clients send the token as `Authorization: Bearer ...`; browsers ask for it (any user name, token as password).
-  Syslog over UDP has no authentication, so keep that port private.
+  Syslog has no authentication, so keep that port private.
 - **The Docker socket** gives whoever holds it root on the host. The syslog or HTTP route avoids it.
 
 ## How it works
@@ -179,12 +279,15 @@ to 20, behind a system prompt that stays byte-identical so providers can cache i
 of the pattern, so the same pattern is never asked about twice, not even after `logpack reset`. An alert pattern that
 returns after 10 quiet minutes shows up in the alerts feed again.
 
-Measured on the 50,000-line sample log with gemini-2.5-flash-lite (October 2026, with the version before the server
-existed): 35 patterns, 2 calls, 6,145 prompt tokens against about 2.76 million for the raw log, $0.0014 against $0.28.
+Errors go first: when a busy service is connected, patterns that call themselves an error are classified before the rest.
 
-**Limits.** Savings depend on repetition: if every line is different, logpack saves nothing. A stack trace sent as
-separate lines becomes several patterns (the Python handler keeps it as one). logpack shows counts and patterns; it does
-not store or search raw lines, and it does not send notifications.
+Measured on the 50,000-line sample log with gemini-3.5-flash-lite (December 2026): 36 patterns, 2 calls, 6,265 prompt
+tokens against about 3.2 million for the raw log, $0.0034 against $0.48 at the paid price. Prompt caching was not
+available on the key used, so nothing in those numbers comes from caching.
+
+**Limits.** Savings depend on repetition: if every line is different, logpack saves nothing. The indented lines of a stack
+trace or SQL statement are counted but not shown; its first line, exception and causes each get a pattern. logpack shows
+counts and patterns; it does not store or search raw lines, and it does not send notifications.
 
 ## Development
 

@@ -1,4 +1,4 @@
-"""Where log lines come from: files, Docker containers and syslog. (HTTP input lives in server.py.)
+"""Where log lines come from: files, Docker containers, journald and syslog. (HTTP input: ingest.py.)
 
 Each source runs in its own thread and hands batches to `submit(Batch)`, which blocks while the engine is
 busy. A batch carries the position reached, and the engine saves that position together with the counts,
@@ -6,16 +6,19 @@ so a restart continues where the last checkpoint left off.
 """
 import fnmatch
 import glob
+import json
 import logging
 import os
 import re
 import shutil
 import socket
+import socketserver
 import subprocess
 import sys
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Protocol
 
@@ -53,6 +56,16 @@ class _Tail:
     inode: int
     offset: int
     skip_line: bool = False  # inside a line longer than CHUNK whose start was already submitted
+
+
+K8S_LINK = re.compile(r"[^_/]+_(?P<ns>[^_/]+)_(?P<c>[^/]+)-[0-9a-f]{64}\.log$")  # /var/log/containers
+K8S_POD = re.compile(r"[/\\](?P<ns>[^_/\\]+)_[^_/\\]+_[^/\\]+[/\\](?P<c>[^/\\]+)[/\\]\d+\.log$")  # /var/log/pods
+
+
+def source_name(path: str) -> str:
+    """The file's name, or namespace/container for a Kubernetes node's log files."""
+    m = K8S_LINK.search(path) or K8S_POD.search(path)
+    return f"{m['ns']}/{m['c']}" if m else Path(path).name.removesuffix(".log")
 
 
 def _open_shared(path: str):
@@ -124,7 +137,7 @@ class FileSource:
             for path in paths:
                 path = os.path.abspath(path)
                 if path not in self.tails and not path.endswith((".gz", ".bz2", ".xz", ".zst", ".zip")):
-                    self._open(path, name or Path(path).name.removesuffix(".log"))
+                    self._open(path, name or source_name(path))
 
     def _open(self, path: str, source: str, from_start: bool = False) -> None:
         try:
@@ -283,6 +296,7 @@ class DockerSource:
 
     def _pump(self, name: str, proc: subprocess.Popen, submit: Submit, stop: threading.Event) -> None:
         rest = b""
+        resumed = self.last.get(name, "")  # --since is inclusive: up to here was already counted
         try:
             while data := proc.stdout.read(65536):
                 *done, rest = (rest + data).split(b"\n")
@@ -290,16 +304,17 @@ class DockerSource:
                 stamps, lines = [], []
                 for raw in done:
                     ts, _, line = raw.rstrip(b"\r").decode("utf-8", "replace").partition(" ")
-                    if ts > self.last.get(name, ""):  # --since is inclusive: skip what was already counted
+                    if ts > resumed:  # not "later than the previous line": stdout, stderr and clocks can overlap
                         stamps.append(ts)
                         lines.append(line)
                 if not lines:
                     continue
-                batch = Batch(name, lines, stamps, (f"docker:{name}", {"ts": stamps[-1]}))
+                latest = max(self.last.get(name, ""), *stamps)
+                batch = Batch(name, lines, stamps, (f"docker:{name}", {"ts": latest}))
                 while not submit(batch):
                     if stop.is_set():
                         return
-                self.last[name] = stamps[-1]
+                self.last[name] = latest
         finally:
             proc.terminate()
             proc.wait()
@@ -326,32 +341,111 @@ def parse_syslog(packet: str) -> tuple[str, str | None, str]:
     return "syslog", ts, text
 
 
+FRAME = re.compile(rb"(\d{1,7}) (?=<)")
+MAX_CONNECTIONS = 256
+
+
+def split_frames(buffer: bytes) -> tuple[list[bytes], bytes]:
+    """Complete syslog messages in a TCP stream, and the unfinished rest (RFC 6587: counted or by line)."""
+    frames = []
+    while buffer:
+        if m := FRAME.match(buffer):
+            end = m.end() + int(m[1])
+            if len(buffer) < end:
+                break
+            frames.append(buffer[m.end():end])
+            buffer = buffer[end:].lstrip(b"\n")
+        else:
+            line, newline, rest = buffer.partition(b"\n")
+            if not newline:
+                break
+            frames.append(line)
+            buffer = rest
+    return frames, buffer
+
+
 class SyslogSource:
-    """Listen for syslog over UDP: nginx, rsyslog and Docker's syslog driver can all send it."""
+    """Listen for syslog on one port, UDP and TCP: nginx, HAProxy, rsyslog, Docker's syslog driver..."""
     finite = False
 
     def __init__(self, host: str, port: int):
         family = socket.AF_INET6 if ":" in host else socket.AF_INET
         self.sock = socket.socket(family, socket.SOCK_DGRAM)
+        source = self
+
+        class Connection(socketserver.BaseRequestHandler):
+            def handle(self):
+                source._connection(self.request)
+
+        class Listener(socketserver.ThreadingTCPServer):
+            address_family = family
+            allow_reuse_address = os.name == "posix"  # on Windows it would let two servers share the port
+            daemon_threads = True
+            block_on_close = False
+
         try:
+            self.tcp = Listener((host, port), Connection)
+            port = self.tcp.server_address[1]
             self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20)  # rides out bursts
             self.sock.bind((host, port))
         except OSError as e:
             self.sock.close()
-            raise ConfigError(f"cannot listen for syslog on {host}:{port}/udp: {e}") from None
+            if hasattr(self, "tcp"):
+                self.tcp.server_close()
+            raise ConfigError(f"cannot listen for syslog on {host}:{port}: {e}") from None
+        self.port = port
         self.sock.settimeout(0.2)
+        self.connections = 0
+        self.submit: Submit = lambda batch: False
+        self.stop = threading.Event()
+
+    def _send(self, packets: list[bytes]) -> None:
+        batches: dict[str, Batch] = {}
+        for packet in packets:
+            source, ts, msg = parse_syslog(packet.decode("utf-8", "replace"))
+            batch = batches.setdefault(source, Batch(source, [], []))
+            for line in msg.splitlines():
+                batch.lines.append(line)
+                batch.ts.append(ts or "")
+        for batch in batches.values():
+            if batch.lines and not self.submit(batch) and not self.stop.is_set():
+                log.warning("too busy: dropped %d syslog lines from %s", len(batch.lines), batch.source)
+
+    def _connection(self, conn: socket.socket) -> None:
+        if self.connections >= MAX_CONNECTIONS:
+            log.warning("refused a syslog connection: %d are open", self.connections)
+            return
+        self.connections += 1
+        rest = b""
+        try:
+            conn.settimeout(1)
+            while not self.stop.is_set():
+                try:
+                    data = conn.recv(65536)
+                except TimeoutError:
+                    continue
+                if not data:
+                    break
+                frames, rest = split_frames(rest + data)
+                self._send(frames)
+                if len(rest) > CHUNK:  # not syslog, or a runaway message
+                    log.warning("closed a syslog connection: message longer than %d bytes", CHUNK)
+                    return
+            if rest:
+                self._send([rest])
+        except OSError as e:
+            log.debug("syslog connection: %s", e)
+        finally:
+            self.connections -= 1
 
     def run(self, submit: Submit, stop: threading.Event) -> None:
-        waiting: dict[str, Batch] = {}
+        self.submit, self.stop = submit, stop
+        threading.Thread(target=self.tcp.serve_forever, kwargs={"poll_interval": 0.2}, daemon=True, name="syslog-tcp").start()
+        waiting: list[bytes] = []
         flush_at = 0.0
         while not stop.is_set():
             try:
-                packet, _ = self.sock.recvfrom(65535)
-                source, ts, msg = parse_syslog(packet.decode("utf-8", "replace"))
-                batch = waiting.setdefault(source, Batch(source, [], []))
-                for line in msg.splitlines():
-                    batch.lines.append(line)
-                    batch.ts.append(ts or "")
+                waiting.append(self.sock.recvfrom(65535)[0])
             except TimeoutError:
                 pass
             except OSError as e:  # Windows reports an earlier ICMP error on the next receive
@@ -359,8 +453,101 @@ class SyslogSource:
             now = time.monotonic()
             if waiting and now >= flush_at:
                 flush_at = now + 0.2
-                for batch in waiting.values():
-                    if not submit(batch) and not stop.is_set():
-                        log.warning("too busy: dropped %d syslog lines from %s", len(batch.lines), batch.source)
-                waiting = {}
+                self._send(waiting)
+                waiting = []
+        self.tcp.shutdown()
+        self.tcp.server_close()
         self.sock.close()
+
+
+# ------------------------------------------------------------------ journald
+JOURNAL_LEVELS = {"0": "EMERG", "1": "ALERT", "2": "CRITICAL", "3": "ERROR", "4": "WARN"}  # 5-7 say nothing
+
+
+def _own_unit() -> str:
+    """The systemd service this process runs in, or ""."""
+    try:
+        m = re.search(r"/([^/\n]+\.service)$", Path("/proc/self/cgroup").read_text(), re.MULTILINE)
+        return m[1] if m else ""
+    except OSError:
+        return ""
+
+
+def _journal_source(r: dict) -> str:
+    """The service, or for anything outside one the name it logs under. (Services log as `sh`, `python`, `node`...)"""
+    if r.get("_TRANSPORT") == "kernel":
+        return "kernel"
+    unit = str(r.get("_SYSTEMD_UNIT", ""))
+    if unit.endswith(".service"):
+        return unit.removesuffix(".service").partition("@")[0]  # sshd@7-10.0.0.1:22-...: one source, not one each
+    return str(r.get("SYSLOG_IDENTIFIER") or "journal")
+
+
+def parse_journal(raw: bytes) -> tuple[str, str, str, str, str] | None:
+    """(source, timestamp, line, cursor, unit) from one line of `journalctl -o json`."""
+    try:
+        r = json.loads(raw)
+        message = r.get("MESSAGE")
+        if isinstance(message, list):  # journald's way to pass bytes that are not UTF-8
+            message = bytes(message).decode("utf-8", "replace")
+        if not isinstance(message, str):
+            return None
+        ts = datetime.fromtimestamp(int(r["__REALTIME_TIMESTAMP"]) / 1e6, timezone.utc).isoformat(timespec="milliseconds")
+        line = " | ".join(part.strip() for part in message.splitlines() if part.strip())
+        if line and (level := JOURNAL_LEVELS.get(str(r.get("PRIORITY")))):
+            line = json.dumps({"level": level, "msg": line}, ensure_ascii=False)
+        return _journal_source(r), ts, line, r["__CURSOR"], str(r.get("_SYSTEMD_UNIT", ""))
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+class JournalSource:
+    """Follow the systemd journal, whole or only some units, using journalctl."""
+    finite = False
+
+    def __init__(self, units: list[str], positions: dict[str, dict]):
+        if not shutil.which("journalctl"):
+            raise ConfigError("sources.journald is set but the `journalctl` command was not found")
+        self.units = [u for u in units if u != "*"]
+        self.cursor = positions.get("journald", {}).get("cursor", "")
+        self.own_unit = _own_unit()
+
+    def run(self, submit: Submit, stop: threading.Event) -> None:
+        while not stop.is_set():
+            start = [f"--after-cursor={self.cursor}"] if self.cursor else ["--lines=1000"]
+            command = ["journalctl", "--follow", "--output=json", *start, *(f"--unit={u}" for u in self.units)]
+            proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+            threading.Thread(target=lambda p=proc: (stop.wait(), p.terminate()), daemon=True).start()
+            log.info("following the systemd journal%s", f" ({', '.join(self.units)})" if self.units else "")
+            rest = b""
+            while data := proc.stdout.read(65536):
+                *done, rest = (rest + data).split(b"\n")
+                self._send(done, submit, stop)
+            error = proc.stderr.read().decode("utf-8", "replace").strip()
+            proc.wait()
+            if not stop.is_set():
+                log.warning("journalctl ended: %s", error[:300] or "no reason given")
+                stop.wait(RESCAN_SECONDS)
+
+    def _send(self, raws: list[bytes], submit: Submit, stop: threading.Event) -> None:
+        batches: dict[str, Batch] = {}
+        cursor = ""
+        for raw in raws:
+            entry = parse_journal(raw)
+            if entry is None:
+                continue
+            source, ts, line, cursor, unit = entry
+            if line and not (unit and unit == self.own_unit):  # as a service, our own output lands in the journal too
+                batch = batches.setdefault(source, Batch(source, [], []))
+                batch.lines.append(line)
+                batch.ts.append(ts)
+        if not cursor:
+            return
+        batches = batches or {"": Batch("", [])}
+        for i, batch in enumerate(batches.values(), 1):
+            if i == len(batches):  # the position is only reached once every source's lines are in
+                batch.position = ("journald", {"cursor": cursor})
+            while not submit(batch):
+                if stop.is_set():
+                    return
+        self.cursor = cursor

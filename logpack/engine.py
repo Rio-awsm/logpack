@@ -135,7 +135,11 @@ class Engine:
     def _feed(self, batch: Batch) -> None:
         fed = 0
         for i, line in enumerate(batch.lines):
-            seen = self.p.feed(line, batch.source, batch.ts[i] if batch.ts else None)
+            try:
+                seen = self.p.feed(line, batch.source, batch.ts[i] if batch.ts else None)
+            except Exception:  # one odd line must not stop everything else
+                log.exception("skipped a line from %s that could not be processed", batch.source)
+                continue
             if seen is None:
                 continue
             fed += 1
@@ -144,7 +148,8 @@ class Engine:
                 verdict = self.p.verdict(cid)
                 if verdict and verdict[2] == "alert":
                     self._event(cid, "back")
-        self._per_source[batch.source] += fed
+        if fed:
+            self._per_source[batch.source] += fed
         if batch.position:
             self.p.offsets[batch.position[0]] = batch.position[1]
 
@@ -183,10 +188,11 @@ class Engine:
         elif self.p.totals.served_from_store:
             self._announce_known()  # a known template can show up without any LLM call
 
-        rows, severities = [], Counter()
+        rows, severities, severity_lines = [], Counter(), Counter()
         for cid, p in self.p.patterns.items():
             name, severity, action, reason = self.p.verdict(cid) or (None, None, None, None)
             severities[severity or "pending"] += 1
+            severity_lines[severity or "pending"] += p.count
             rows.append({"cid": cid, "count": p.count, "template": self.p.templates[cid][:config.MAX_LINE_CHARS // 8],
                          "name": name, "severity": severity, "action": action, "reason": reason,
                          "first_ts": p.first_ts, "last_ts": p.last_ts, "last_wall": p.last_wall, "sources": dict(p.sources)})
@@ -197,7 +203,7 @@ class Engine:
             "status": self._status, "now": time.time(), "started": self._started, "since": self.p.totals.since,
             "model": client.model if client else "", "llm": {"state": state, "detail": detail},
             "rate": self._rates[-1], "rates": list(self._rates), "queued": self.queue.qsize(),
-            "sources": dict(self._per_source.most_common(50)), "severities": dict(severities),
+            "sources": dict(self._per_source.most_common(50)), "severities": dict(severities), "severity_lines": dict(severity_lines),
             "metrics": asdict(self.p.metrics()), "rows": rows[:MAX_ROWS], "hidden_rows": max(0, len(rows) - MAX_ROWS),
             "events": list(self._events), "calls": list(self._calls), "seq": self._seq,
         }

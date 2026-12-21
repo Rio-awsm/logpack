@@ -30,7 +30,7 @@ def test_connection(s: config.Settings, console: Console) -> bool:
     try:
         result = client.probe(lambda msg: console.print(f"  [green]✓[/] {msg}"))
     except (OpenAIError, llm.BadReply) as e:
-        console.print("  [red]✗[/] " + describe_error(e).replace("[", r"\["))
+        console.print("  [red]✗[/] " + describe_error(e).replace("[", r"\["), soft_wrap=True)
         return False
     for v in result.verdicts:
         console.print(f"    {v.name}: {v.severity} / {v.action}", style="dim", markup=False)
@@ -80,7 +80,11 @@ def _choose_sources(s: config.Settings, console: Console) -> None:
             answer = Prompt.ask("Containers to follow (names or globs, * for all, empty for none)", console=console,
                                 default=",".join(s.sources.docker))
             s.sources.docker = [p.strip() for p in answer.split(",") if p.strip()]
-    if Confirm.ask(f"Accept syslog on UDP port {config.DEFAULT_SYSLOG_PORT} (nginx and Docker can send it)?", console=console,
+    if shutil.which("journalctl"):
+        answer = Prompt.ask("systemd units to follow (comma separated, * for the whole journal, empty for none)", console=console,
+                            default=",".join(s.sources.journald))
+        s.sources.journald = [u.strip() for u in answer.split(",") if u.strip()]
+    if Confirm.ask(f"Accept syslog on port {config.DEFAULT_SYSLOG_PORT} (nginx and Docker can send it)?", console=console,
                    default=bool(s.sources.syslog_port)):
         s.sources.syslog_port = s.sources.syslog_port or config.DEFAULT_SYSLOG_PORT
     else:
