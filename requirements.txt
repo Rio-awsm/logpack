@@ -1,6 +1,7 @@
 # Exact versions logpack is tested with (what the Docker image installs).
 # The supported ranges are in pyproject.toml; keep the two lists in step.
 aiohttp==3.14.5
+anthropic==2.24.0
 cramjam==2.15.1
 drain3==0.9.11
 openai==3.28.0

@@ -25,7 +25,7 @@ def _console() -> Console:
 
 
 def _llm_client(s: config.Settings) -> llm.Client | None:
-    return llm.Client(s.llm, s.data_dir / PROFILE) if s.llm.ready else None
+    return llm.connect(s.llm, s.data_dir / PROFILE) if s.llm.ready else None
 
 
 def _remote(args, s: config.Settings) -> RemoteFeed:
@@ -83,6 +83,7 @@ def cmd_doctor(args) -> int:
 
 # ------------------------------------------------------------------ server
 def cmd_serve(args) -> int:
+    from logpack.connectors import ConnectorSource
     from logpack.engine import Engine
     from logpack.pipeline import Pipeline
     from logpack.server import LogpackServer
@@ -91,7 +92,7 @@ def cmd_serve(args) -> int:
     tty = sys.stderr.isatty()
     logging.basicConfig(level=logging.INFO, format="%(message)s" if tty else "%(asctime)s %(levelname)s %(message)s",
                         handlers=[RichHandler(console=Console(stderr=True), show_path=False, log_time_format="[%X]")] if tty else None)
-    for noisy in ("httpx", "httpx2", "openai", "drain3", "aiohttp"):
+    for noisy in ("httpx", "httpx2", "openai", "anthropic", "drain3", "aiohttp"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
     s = config.load()
@@ -101,6 +102,9 @@ def cmd_serve(args) -> int:
     s.sources.docker += args.docker or []
     s.sources.journald += args.journald or []
     s.sources.syslog_port = args.syslog_port if args.syslog_port is not None else s.sources.syslog_port
+    s.connectors += [config.parse_connector(c) for c in args.connector or []]
+    s.connectors += [config.parse_connector(c, command=True) for c in args.command or []]
+    config.check_names(s.connectors)
     if not s.llm.ready:
         log.warning("no LLM configured (run `logpack init`): patterns will be grouped but not classified")
     if s.server.host not in ("127.0.0.1", "localhost", "::1") and not s.server.token:
@@ -118,6 +122,7 @@ def cmd_serve(args) -> int:
             sources.append(JournalSource(s.sources.journald, pipeline.offsets))
         if s.sources.syslog_port:
             sources.append(SyslogSource(s.server.host, s.sources.syslog_port))
+        sources += [ConnectorSource(c, pipeline.offsets) for c in s.connectors]
         engine = Engine(pipeline, sources)
         runner = await LogpackServer(engine, s).start()  # the port check, before any log is read
         engine.start()
@@ -147,6 +152,110 @@ def cmd_serve(args) -> int:
         return asyncio.run(main())
     except KeyboardInterrupt:
         return 0
+
+
+# ------------------------------------------------------------------ custom connectors
+def _options(pairs: list[str] | None) -> dict:
+    out = {}
+    for pair in pairs or []:
+        key, eq, value = pair.partition("=")
+        if not eq or not key:
+            raise config.ConfigError(f"--option takes KEY=VALUE, got {pair!r}")
+        out[key] = value
+    return out
+
+
+def cmd_connector_new(args) -> int:
+    from logpack.connectors import TEMPLATE
+
+    path = Path(args.name if args.name.endswith(".py") else args.name + ".py")
+    if path.exists():
+        raise config.ConfigError(f"{path} already exists")
+    path.write_text(TEMPLATE.format(name=path.stem, file=path), encoding="utf-8")
+    print(f"Wrote {path}. It already works; try it with:  logpack connector test {path}")
+    return 0
+
+
+def cmd_connector_test(args) -> int:
+    """Run a connector for a moment and show what logpack would get. Nothing is saved."""
+    import threading
+
+    from logpack.connectors import ConnectorSource
+
+    log.setLevel(logging.ERROR)  # failures are printed below
+    known = {c.name: c for c in config.load().connectors}
+    if args.command:
+        c = config.ConnectorSettings(args.target or "test", command=args.command)
+    elif args.target in known:
+        c = known[args.target]
+    elif args.target:
+        c = config.parse_connector(args.target)
+    else:
+        raise config.ConfigError("name a connector, a .py file or --command")
+    c.options = {**c.options, **_options(args.option)}
+    source, stop, shown = ConnectorSource(c, {}), threading.Event(), []
+
+    def show(batch) -> bool:
+        for ts, line in zip(batch.ts, batch.lines):
+            if len(shown) < args.max:
+                shown.append(line)
+                print(f"{batch.source} | {ts + ' | ' if ts else ''}{line[:300]}", flush=True)
+        if len(shown) >= args.max:
+            stop.set()
+        return True
+
+    thread = threading.Thread(target=source.run, args=(show, stop), daemon=True)
+    thread.start()
+    deadline = time.monotonic() + args.seconds
+    while time.monotonic() < deadline and not stop.is_set() and source.state != "error" and not (source.passes and shown):
+        time.sleep(0.05)
+    failed, detail = source.state == "error", source.detail
+    stop.set()
+    thread.join(6)
+    if failed:
+        print(f"\n{c.name} failed: {detail}", file=sys.stderr)
+        return 1
+    if not shown:
+        print(f"\n{c.name} runs, but gave no line in {args.seconds:g} seconds.", file=sys.stderr)
+        return 1
+    print(f"\n{c.name} works: {len(shown)} lines shown." + (f" Last position: {source.position!r}" if source.position is not None else ""))
+    return 0
+
+
+def cmd_connector_add(args) -> int:
+    from logpack.connectors import ConnectorSource
+    from logpack.onboard import absolute
+
+    s = config.load(env=False)
+    if bool(args.python) == bool(args.command):
+        raise config.ConfigError("give either --python FILE or --command COMMAND")
+    c = config.parse_connector(f"{args.name}={args.python or args.command}", command=bool(args.command))
+    c.every, c.options = args.every, _options(args.option)
+    if c.python:
+        c.python = absolute(c.python)
+    s.connectors = [old for old in s.connectors if old.name != c.name] + [c]
+    ConnectorSource(c, {})  # loads the file and looks up the options
+    print(f"Saved {c.name} in {config.save(s)}. Restart `logpack serve` to use it.")
+    return 0
+
+
+def cmd_connector_remove(args) -> int:
+    s = config.load(env=False)
+    kept = [c for c in s.connectors if c.name != args.name]
+    if len(kept) == len(s.connectors):
+        raise config.ConfigError(f"there is no connector {args.name!r} in {config.config_path()}")
+    s.connectors = kept
+    print(f"Removed {args.name} from {config.save(s)}. Restart `logpack serve`.")
+    return 0
+
+
+def cmd_connector_list(args) -> int:
+    connectors = config.load().connectors
+    for c in connectors:
+        print(f"{c.name:<20} {c.python or c.command}")
+    if not connectors:
+        print("No connectors yet. Start one with: logpack connector new my-system")
+    return 0
 
 
 def cmd_reset(args) -> int:
@@ -306,6 +415,33 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--host", help="address to listen on (default 127.0.0.1)")
     p.add_argument("--port", type=int, help=f"port (default {config.DEFAULT_PORT})")
     sources(p)
+
+    p.add_argument("--connector", action="append", metavar="[NAME=]FILE.py", help="your own connector; repeatable")
+    p.add_argument("--command", action="append", metavar="NAME=COMMAND", help="read the output of a command; repeatable")
+
+    group = sub.add_parser("connector", help="read from any other system, with a command or your own Python").add_subparsers(
+        dest="action", metavar="ACTION", required=True)
+
+    def connector(name, func, help):
+        p = group.add_parser(name, help=help, description=help)
+        p.set_defaults(func=func)
+        return p
+
+    connector("new", cmd_connector_new, "write a working example to start from").add_argument("name")
+    p = connector("test", cmd_connector_test, "run one for a moment and show what it reads; saves nothing")
+    p.add_argument("target", nargs="?", default="", help="a .py file, or the name of a saved connector")
+    p.add_argument("--command", help="test a command instead")
+    p.add_argument("--option", action="append", metavar="KEY=VALUE")
+    p.add_argument("--seconds", type=float, default=15)
+    p.add_argument("--max", type=int, default=20, help="stop after this many lines")
+    p = connector("add", cmd_connector_add, "save one in config.toml, replacing one with the same name")
+    p.add_argument("name")
+    p.add_argument("--python", metavar="FILE.py")
+    p.add_argument("--command")
+    p.add_argument("--option", action="append", metavar="KEY=VALUE", help="use ${NAME} as the value to read a secret from the environment")
+    p.add_argument("--every", type=float, default=10.0, help="seconds until it runs again after it has finished (default 10)")
+    connector("remove", cmd_connector_remove, "take one out of config.toml").add_argument("name")
+    connector("list", cmd_connector_list, "show the saved ones")
 
     remote(command("dash", cmd_dash, "attach the live dashboard to a running server"))
     p = command("status", cmd_status, "print the numbers and top patterns once")

@@ -239,6 +239,23 @@ def split_header(line: str) -> tuple[str | None, str]:
     return ts, line
 
 
+ZONED = re.compile(r"\d{2}:\d{2}:\d{2}(?:[.,]\d+)? ?(?:Z|UTC|GMT|[+-]\d{2}:?\d{2})(?![\w:])")
+
+
+def moment(ts: str | None) -> datetime | None:
+    """The point in time a log timestamp means, in local time; None if it does not name its time zone or its day."""
+    m = ZONED.search(ts or "")
+    if not m:
+        return None
+    text = re.sub(r" ?(?:Z|UTC|GMT)$", "+0000", ts[:m.end()].strip().lstrip("[")).replace(",", ".")
+    try:
+        if "/" in text:
+            return datetime.strptime(text, "%d/%b/%Y:%H:%M:%S %z").astimezone()
+        return datetime.fromisoformat(text.replace(" +", "+").replace(" -", "-")).astimezone()
+    except (ValueError, OSError, OverflowError):
+        return None
+
+
 def redact(message: str) -> str:
     for pattern, replacement in SECRETS:
         message = pattern.sub(replacement, message)

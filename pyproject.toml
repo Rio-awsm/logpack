@@ -13,6 +13,7 @@ license-files = ["LICENSE"]
 keywords = ["logs", "monitoring", "observability", "llm", "tui", "drain3"]
 dependencies = [
     "aiohttp>=3.10,<4",
+    "anthropic>=2,<3",  # Claude; its OpenAI-compatible endpoint has no prompt caching
     "cramjam>=2.15,<3",  # Snappy, for Loki clients
     "drain3>=0.9.11,<0.10",
     "openai>=3,<4",
@@ -41,7 +42,7 @@ path = "logpack/__init__.py"
 packages = ["logpack"]
 
 [tool.hatch.build.targets.sdist]
-include = ["/logpack", "/tests", "/README.md", "/LICENSE"]
+include = ["/logpack", "/tests", "/examples/connectors", "/demo", "/README.md", "/LICENSE"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

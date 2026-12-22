@@ -23,12 +23,13 @@ class ServerError(Exception):
     """The server could not be reached or refused the request; the message is shown to the user."""
 
 
-def request(url: str, token: str = "", data: bytes | None = None, timeout: float = 10.0) -> dict:
+def request(url: str, token: str = "", data: bytes | None = None, timeout: float = 10.0,
+            kind: str = "text/plain; charset=utf-8") -> dict:
     req = urllib.request.Request(url, data=data)
     if token:
         req.add_header("Authorization", f"Bearer {token}")
     if data is not None:
-        req.add_header("Content-Type", "text/plain; charset=utf-8")
+        req.add_header("Content-Type", kind)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read())
@@ -50,6 +51,9 @@ class RemoteFeed:
 
     def state(self, since: int = 0) -> dict:
         return request(f"{self.url}/api/state?since={since}", self.token)
+
+    def mark(self, cid: int, action: str) -> None:
+        request(f"{self.url}/api/mark", self.token, json.dumps({"cid": cid, "action": action}).encode(), kind="application/json")
 
 
 class Sender:

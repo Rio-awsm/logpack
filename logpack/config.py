@@ -5,8 +5,10 @@ environment; `logpack init` writes the file for everyone else.
 """
 import json
 import os
+import re
 import tomllib
 from dataclasses import dataclass, field
+from datetime import date, datetime, time as dt_time
 from pathlib import Path
 
 import platformdirs
@@ -20,10 +22,10 @@ DRAIN_SIM_TH = 0.7
 MAX_PATTERNS = 5_000  # least recently used patterns are dropped past this, so memory stays bounded
 MAX_LINE_CHARS = 16_000
 
-# Prompt caching. Explicit caches are billed (or expire) by TTL: short for one-off file runs, long
-# for a server, where new patterns can arrive minutes apart.
-CACHE_TTL_FILE = "120s"
-CACHE_TTL_STREAM = "600s"
+# Prompt caching. These lifetimes (seconds) are only for caches that are billed by the hour, Gemini behind
+# LiteLLM: short for one-off file runs, long for a server. Other providers have fixed lifetimes, see llm.py.
+CACHE_TTL_FILE = 120
+CACHE_TTL_STREAM = 600
 RESNAPSHOT_AFTER = 25  # tail patterns before the cached catalog is rebuilt
 CATALOG_MAX = 100  # known patterns shown to the model; the rest cost tokens without helping
 
@@ -41,7 +43,8 @@ class LLMSettings:
     base_url: str = ""
     api_key: str = ""
     model: str = ""
-    cache: str = "auto"  # auto: detect | off: never send cache_control
+    api: str = "auto"  # auto: by the URL | openai | anthropic: which format the endpoint speaks
+    cache: str = "auto"  # auto: detect | off: never ask for prompt caching
     timeout: float = 120.0
     max_calls_per_hour: int = 120  # spending guard for a server that never stops
     # USD per 1M tokens; without them the dashboard shows tokens but no dollar figures
@@ -77,10 +80,21 @@ class SourceSettings:
 
 
 @dataclass
+class ConnectorSettings:
+    """A log source the user brings along: a Python function or a command. See connectors.py."""
+    name: str
+    python: str = ""  # file.py, file.py:function or package.module:function
+    command: str = ""
+    every: float = 10.0  # seconds until it runs again after it has finished
+    options: dict = field(default_factory=dict)  # handed to the function, or to the command as LOGPACK_OPT_*
+
+
+@dataclass
 class Settings:
     llm: LLMSettings = field(default_factory=LLMSettings)
     server: ServerSettings = field(default_factory=ServerSettings)
     sources: SourceSettings = field(default_factory=SourceSettings)
+    connectors: list[ConnectorSettings] = field(default_factory=list)
     data_dir: Path = field(default_factory=lambda: Path(platformdirs.user_data_dir("logpack", appauthor=False)))
 
     @property
@@ -102,6 +116,7 @@ ENV = {
     "LOGPACK_BASE_URL": ("llm", "base_url"),
     "LOGPACK_API_KEY": ("llm", "api_key"),
     "LOGPACK_MODEL": ("llm", "model"),
+    "LOGPACK_API": ("llm", "api"),
     "LOGPACK_CACHE": ("llm", "cache"),
     "LOGPACK_LLM_TIMEOUT": ("llm", "timeout"),
     "LOGPACK_MAX_CALLS_PER_HOUR": ("llm", "max_calls_per_hour"),
@@ -137,7 +152,48 @@ def _coerce(key: str, value, where: str):
         raise ConfigError(f"{where}: {key} must be a {kind.__name__}, got {value!r}") from None
 
 
-def load(path: Path | None = None) -> Settings:
+def parse_connector(spec: str, command: bool = False) -> ConnectorSettings:
+    """"name=file.py" or "name=command"; for a file the name may be left out."""
+    name, eq, rest = spec.partition("=")
+    if eq and re.fullmatch(r"[\w.-]+", name.strip()) and rest.strip():
+        name, rest = name.strip(), rest.strip()
+    elif command:
+        raise ConfigError(f"a command connector needs a name: NAME=COMMAND, got {spec!r}")
+    else:
+        rest = spec.strip()
+        name = re.sub(r"[^\w.-]", "-", Path(re.sub(r":\w+$", "", rest)).stem)
+    return ConnectorSettings(name, command=rest) if command else ConnectorSettings(name, python=rest)
+
+
+def _load_connectors(items, where: str) -> list[ConnectorSettings]:
+    if not isinstance(items, list):
+        raise ConfigError(f"{where}: write connectors as [[connectors]], with two brackets")
+    found = []
+    for item in items:
+        name = str(item.get("name", ""))
+        if not re.fullmatch(r"[\w.-]+", name):
+            raise ConfigError(f"{where}: every connector needs a name of letters, digits, '.', '_' or '-', got {name!r}")
+        unknown = set(item) - {"name", "python", "command", "every", "options"}
+        if unknown:
+            raise ConfigError(f"{where}: unknown setting {sorted(unknown)[0]!r} in connector {name!r} (its own settings go under [connectors.options])")
+        if bool(item.get("python")) == bool(item.get("command")):
+            raise ConfigError(f"{where}: connector {name!r} needs either python or command")
+        every, options = item.get("every", 10.0), item.get("options", {})
+        if isinstance(every, bool) or not isinstance(every, (int, float)) or every < 0 or not isinstance(options, dict):
+            raise ConfigError(f"{where}: connector {name!r}: every must be a number of seconds and options a table")
+        found.append(ConnectorSettings(name, str(item.get("python", "")), str(item.get("command", "")), float(every), options))
+    return found
+
+
+def check_names(connectors: list[ConnectorSettings]) -> None:
+    names = [c.name for c in connectors]
+    for name in names:
+        if names.count(name) > 1:
+            raise ConfigError(f"two connectors are called {name!r}")
+
+
+def load(path: Path | None = None, env: bool = True) -> Settings:
+    """env=False: only what the file says, for changing the file without baking the environment into it."""
     path = path or config_path()
     s = Settings()
     if path.exists():
@@ -147,6 +203,7 @@ def load(path: Path | None = None) -> Settings:
             raise ConfigError(f"{path} is not valid TOML: {e}") from None
         if "data_dir" in doc:
             s.data_dir = Path(doc.pop("data_dir")).expanduser()
+        s.connectors = _load_connectors(doc.pop("connectors", []), str(path))
         for section, values in doc.items():
             target = getattr(s, section, None)
             if section not in ("llm", "server", "sources") or not isinstance(values, dict):
@@ -155,15 +212,31 @@ def load(path: Path | None = None) -> Settings:
                 if not hasattr(target, key):
                     raise ConfigError(f"{path}: unknown setting {section}.{key}")
                 setattr(target, key, _coerce(key, value, str(path)))
-    for var, (section, key) in ENV.items():
+    for var, (section, key) in ENV.items() if env else ():
         value = os.environ.get(var, "").strip()
         if value:  # an empty variable (common in compose files) means "not set"
             setattr(getattr(s, section), key, _coerce(key, value, var))
-    if os.environ.get("LOGPACK_DATA_DIR"):
+    if env and os.environ.get("LOGPACK_DATA_DIR"):
         s.data_dir = Path(os.environ["LOGPACK_DATA_DIR"]).expanduser()
+    if env:
+        s.connectors += [parse_connector(spec) for spec in os.environ.get("LOGPACK_CONNECTORS", "").split(",") if spec.strip()]
+    check_names(s.connectors)
+    if s.llm.api not in ("auto", "openai", "anthropic"):
+        raise ConfigError(f"llm.api must be 'auto', 'openai' or 'anthropic', got {s.llm.api!r}")
     if s.llm.cache not in ("auto", "off"):
         raise ConfigError(f"llm.cache must be 'auto' or 'off', got {s.llm.cache!r}")
     return s
+
+
+def _toml(value) -> str:
+    """JSON strings, numbers, booleans and arrays are valid TOML once non-ASCII is kept as is; tables are not."""
+    if isinstance(value, dict):
+        return "{" + ", ".join(f"{k if re.fullmatch(r'[A-Za-z0-9_-]+', k) else json.dumps(k, ensure_ascii=False)} = {_toml(v)}" for k, v in value.items()) + "}"
+    if isinstance(value, list):
+        return "[" + ", ".join(map(_toml, value)) + "]"
+    if isinstance(value, (datetime, date, dt_time)):
+        return value.isoformat()
+    return json.dumps(value, ensure_ascii=False)
 
 
 def save(s: Settings, path: Path | None = None) -> Path:
@@ -174,10 +247,11 @@ def save(s: Settings, path: Path | None = None) -> Path:
     def line(key, value) -> str:
         if value is None:
             return f"# {key} = "
-        # JSON strings, numbers, booleans and arrays are valid TOML once non-ASCII is kept as is
-        return f"{key} = {json.dumps(value, ensure_ascii=False)}"
+        return f"{key} = {_toml(value)}"
 
     out = ["# Written by `logpack init`. Any LOGPACK_* environment variable overrides these values.", ""]
+    if s.data_dir != Settings().data_dir:
+        out += [line("data_dir", str(s.data_dir)), ""]
     notes = {"price_input": "# USD per 1M tokens, optional: turns on the cost tile",
              "token": "# set a token before listening on anything other than 127.0.0.1",
              "files": '# paths or globs, optionally named: "api=/var/log/api/*.log"',
@@ -190,6 +264,9 @@ def save(s: Settings, path: Path | None = None) -> Path:
                 out.append(notes[key])
             out.append(line(key, value))
         out.append("")
+    for c in s.connectors:
+        out.append("[[connectors]]")
+        out += [line(k, v) for k, v in vars(c).items() if v or k == "every"] + [""]
     # Owner-only from the moment the file exists (no effect on Windows, where the profile dir is private)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with open(fd, "w", encoding="utf-8", newline="\n") as f:

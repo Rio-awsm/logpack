@@ -2,6 +2,7 @@
 
     GET  /              the terminal dashboard, in the browser (textual-serve runs one process per tab)
     GET  /api/state     what `logpack dash` polls
+    POST /api/mark      a person's verdict: {"cid": 7, "action": "alert" | "watch" | "ignore"}
     GET  /metrics       for Prometheus
     GET  /healthz       for container health checks, never needs the token
     POST /ingest        lines as text, or JSON (one object per line, or an array); ?source=name
@@ -53,7 +54,8 @@ class LogpackServer(TextualServer):
         app.middlewares.append(self._auth)
         app.on_shutdown.append(self._end_sessions)
         app.add_routes([
-            web.get("/healthz", self._healthz), web.get("/api/state", self._state), web.get("/metrics", self._metrics),
+            web.get("/healthz", self._healthz), web.get("/api/state", self._state),
+            web.post("/api/mark", self._mark), web.get("/metrics", self._metrics),
             web.post("/ingest", self._ingest),
             web.post("/loki/api/v1/push", self._loki),
             web.post("/v1/logs", self._otlp),
@@ -125,6 +127,17 @@ class LogpackServer(TextualServer):
         except ValueError:
             raise web.HTTPBadRequest(text="since must be a number\n") from None
         return web.json_response(self.engine.state(since))
+
+    async def _mark(self, request: web.Request) -> web.Response:
+        # Another website can make a browser post text here, but not JSON: that needs a permission we never give
+        if request.content_type != "application/json":
+            raise web.HTTPUnsupportedMediaType(text="send JSON\n")
+        try:
+            body = await request.json()
+            self.engine.mark(int(body["cid"]), body["action"])
+        except (ValueError, KeyError, TypeError) as e:
+            raise web.HTTPBadRequest(text=f"expected {{\"cid\": number, \"action\": \"alert|watch|ignore\"}}: {e}\n") from None
+        return web.json_response({"ok": True})
 
     async def _metrics(self, request: web.Request) -> web.Response:
         return web.Response(text=prometheus(self.engine.state()), headers={"Content-Type": "text/plain; version=0.0.4; charset=utf-8"})
@@ -210,7 +223,10 @@ def prometheus(state: dict) -> str:
     metric("pattern_lines_total", "counter", "Log lines by the severity of their pattern.",
            [({"severity": s}, n) for s, n in state["severity_lines"].items()])
     metric("llm_calls_total", "counter", "Requests sent to the model.", [({}, m["calls"])])
-    metric("llm_tokens_total", "counter", "Tokens by kind; cached is a part of prompt.",
-           [({"kind": k}, m[k]) for k in ("prompt", "cached", "output")])
+    metric("llm_tokens_total", "counter", "Tokens by kind; cached (read) and written are parts of prompt.",
+           [({"kind": k}, m[k]) for k in ("prompt", "cached", "written", "output")])
+    if state["connectors"]:
+        metric("connector_up", "gauge", "0 while a custom connector is failing.",
+               [({"connector": c["name"]}, 0 if c["state"] == "error" else 1) for c in state["connectors"]])
     metric("llm_up", "gauge", "0 while the model cannot be used.", [({}, 0 if state["llm"]["state"] in ("error", "off") else 1)])
     return "\n".join(out) + "\n"

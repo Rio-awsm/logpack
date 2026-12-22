@@ -32,6 +32,7 @@ class Engine:
         self.stopping = threading.Event()
         self.failed: BaseException | None = None
         self._running = len(sources)
+        self._source_threads: list[threading.Thread] = []
         self._running_lock = threading.Lock()
         self._finite = bool(sources) and all(s.finite for s in sources)
         self._status = "live"
@@ -39,6 +40,8 @@ class Engine:
         self._rates: deque[float] = deque([0.0] * 60, maxlen=60)
         self._rate_mark = (time.monotonic(), self.p.totals.lines)
         self._per_source: Counter = Counter()
+        self._heard: dict[str, float] = {}  # source -> when its latest line arrived
+        self._commands: queue.SimpleQueue = queue.SimpleQueue()
         self._events: deque[dict] = deque(maxlen=300)
         self._calls: deque[dict] = deque(maxlen=100)
         self._seq = 0
@@ -46,6 +49,8 @@ class Engine:
         self._state: dict = {}
         for p in self.p.patterns.values():
             self._per_source.update(p.sources)
+            for name in p.sources:
+                self._heard[name] = max(self._heard.get(name, 0.0), p.last_wall)
         self._announce_known()
         self._publish()
         self.thread = threading.Thread(target=self._run, name="logpack-engine", daemon=True)
@@ -54,7 +59,9 @@ class Engine:
     def start(self) -> "Engine":
         self.thread.start()
         for s in self.sources:
-            threading.Thread(target=self._run_source, args=(s,), daemon=True, name=type(s).__name__).start()
+            t = threading.Thread(target=self._run_source, args=(s,), daemon=True, name=type(s).__name__)
+            t.start()
+            self._source_threads.append(t)
         return self
 
     def submit(self, batch: Batch, timeout: float = 5.0) -> bool:
@@ -75,11 +82,20 @@ class Engine:
         return {**s, "events": [e for e in s["events"] if e["seq"] > since],
                 "calls": [c for c in s["calls"] if c["seq"] > since]}
 
+    def mark(self, cid: int, action: str) -> None:
+        """A person's opinion of a pattern: alert, watch or ignore. Shows up in the next state."""
+        if action not in ("alert", "watch", "ignore"):
+            raise ValueError("action must be alert, watch or ignore")
+        self._commands.put(lambda: self.p.mark(cid, action))
+
     def stop(self) -> None:
         """Stop reading, process what is queued, save and close."""
         self.stopping.set()
         if self.thread.is_alive():
             self.thread.join(30)
+        deadline = time.monotonic() + 4
+        for t in self._source_threads:  # they may have programs of their own to end
+            t.join(max(0.0, deadline - time.monotonic()))
 
     # ------------------------------------------------------------ source threads
     def _run_source(self, source: Source) -> None:
@@ -112,6 +128,7 @@ class Engine:
                     break
                 if self._finite and not self._running and self._status == "live":
                     self._finish_replay()
+            self._obey()
             self.p.tick()
             now = time.monotonic()
             if now >= next_state:
@@ -122,9 +139,19 @@ class Engine:
                 self.p.checkpoint()
         self.p.close()
 
+    def _obey(self) -> None:
+        while True:
+            try:
+                self._commands.get_nowait()()
+            except queue.Empty:
+                return
+            self._announce_known()
+            self._publish()
+
     def _finish_replay(self) -> None:
         self._status = "finishing"
         while self.p.client and (self.p.pending or self.p._request) and not self.stopping.is_set():
+            self._obey()
             self.p.tick(final=True)
             self._publish()
             if not self.p._request and (self.p.error or self.p.llm_state[0] == "limited"):
@@ -150,6 +177,7 @@ class Engine:
                     self._event(cid, "back")
         if fed:
             self._per_source[batch.source] += fed
+            self._heard[batch.source] = time.time()
         if batch.position:
             self.p.offsets[batch.position[0]] = batch.position[1]
 
@@ -203,7 +231,10 @@ class Engine:
             "status": self._status, "now": time.time(), "started": self._started, "since": self.p.totals.since,
             "model": client.model if client else "", "llm": {"state": state, "detail": detail},
             "rate": self._rates[-1], "rates": list(self._rates), "queued": self.queue.qsize(),
-            "sources": dict(self._per_source.most_common(50)), "severities": dict(severities), "severity_lines": dict(severity_lines),
+            "caching": client.cache_summary() if client and client.profile.probed else "",
+            "budget": client.settings.max_calls_per_hour if client else 0,
+            "sources": dict(self._per_source.most_common(50)), "heard": dict(self._heard),
+            "connectors": [s.health for s in self.sources if hasattr(s, "health")], "severities": dict(severities), "severity_lines": dict(severity_lines),
             "metrics": asdict(self.p.metrics()), "rows": rows[:MAX_ROWS], "hidden_rows": max(0, len(rows) - MAX_ROWS),
             "events": list(self._events), "calls": list(self._calls), "seq": self._seq,
         }

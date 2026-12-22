@@ -1,6 +1,6 @@
 import pytest
 
-from logpack.cluster import HTTP_CLASS, Clusterer, is_urgent, redact, split_header
+from logpack.cluster import HTTP_CLASS, Clusterer, is_urgent, moment, redact, split_header
 from logpack.prompt import PREAMBLE
 
 
@@ -101,3 +101,15 @@ def test_corrupt_state_starts_over(tmp_path):
 
 def test_the_prompt_explains_every_word_logpack_invents():
     assert all(word in PREAMBLE for word in HTTP_CLASS.values())
+
+
+@pytest.mark.parametrize("ts", [
+    "2026-10-10T14:00:00.123456789Z", "2026-10-10 14:00:00.123 UTC [57]", "[2026-10-10 19:30:00 +0530]", "2026-10-10T16:00:00+02:00 stderr F",
+    "10/Oct/2026:14:00:00 +0000", "2026-10-10 14:00:00,5 GMT"])
+def test_moment_with_a_time_zone(ts):
+    assert int(moment(ts).timestamp()) == 1791640800
+
+
+@pytest.mark.parametrize("ts", [None, "", "2026-10-10 14:00:00", "14:00:00Z", "2026-13-40T14:00:00Z", "Oct 10 14:00:00 host", "10/Oct/2026:14:00:00"])
+def test_moment_unknown(ts):
+    assert moment(ts) is None

@@ -56,18 +56,24 @@ def test_wrong_key_is_not_negotiated(endpoint):
         ask(llm.Client(endpoint.settings(api_key="wrong")))
 
 
-@pytest.mark.parametrize("quirk, mode, works", [
-    ({"auto_cache": True}, "plain", True),
-    ({"explicit_cache": True}, "ttl", True),
-    ({"explicit_cache": True, "rejects": {"ttl": "cache_control.ttl: extra field"}}, "ephemeral", True),
-    ({}, "plain", False),
-    ({"rejects": {"cache_control": "unknown field cache_control"}}, "plain", False),
+@pytest.mark.parametrize("model, quirk, mode, works", [
+    ("some-model", {"auto_cache": True}, "plain", True),
+    ("alias", {"explicit_cache": "cache_control"}, "ephemeral", True),
+    ("alias", {"explicit_cache": "prompt_cache_breakpoint"}, "breakpoint", True),
+    ("gpt-5.6", {"explicit_cache": "prompt_cache_breakpoint"}, "breakpoint", True),
+    ("anthropic/claude-sonnet-5.6", {"explicit_cache": "cache_control"}, "ephemeral", True),
+    ("anthropic/claude-haiku-4.5", {}, "ephemeral", False),  # accepted: keep asking, the prompt may just be too short
+    ("gemini-via-litellm", {"explicit_cache": "cache_control"}, "seconds", True),
+    ("gemini-via-litellm", {"explicit_cache": "cache_control", "rejects": {"ttl": "cache_control.ttl: extra field"}}, "plain", False),
+    ("alias", {}, "plain", False),
+    ("alias", {"rejects": {"cache_control": "unknown field cache_control"}}, "plain", False),
+    ("alias", {"auto_cache": True, "rejects": {"prompt_cache_key": 'Unknown name "prompt_cache_key": Cannot find field.'}}, "plain", True),
 ])
-def test_probe_finds_the_cache_that_works(endpoint, monkeypatch, quirk, mode, works):
+def test_probe_finds_the_cache_that_works(endpoint, monkeypatch, model, quirk, mode, works):
     monkeypatch.setattr(llm, "is_local", lambda url: False)  # the fake runs on localhost
     for k, v in quirk.items():
         setattr(endpoint, k, v)
-    c = llm.Client(endpoint.settings())
+    c = llm.Client(endpoint.settings(model=model))
     result = c.probe()
     assert len(result.verdicts) == 2 and c.profile.probed
     assert (c.profile.cache_mode, c.profile.cache_works) == (mode, works)
@@ -76,9 +82,122 @@ def test_probe_finds_the_cache_that_works(endpoint, monkeypatch, quirk, mode, wo
     assert len(endpoint.requests) <= 12
 
 
-def test_cache_off_and_local_endpoints_never_send_cache_control(endpoint):
+def test_cache_off_and_local_endpoints_never_send_cache_control(endpoint, monkeypatch):
     llm.Client(endpoint.settings()).probe()
     assert "cache_control" not in json.dumps(endpoint.requests)
+    c = llm.Client(endpoint.settings(cache="off", model="claude-x"))
+    monkeypatch.setattr(llm, "is_local", lambda url: False)
+    endpoint.requests.clear()
+    c.probe()
+    assert "cache" not in {k.partition("_")[2][:5] for r in endpoint.requests for k in r} and "cache_control" not in json.dumps(endpoint.requests)
+    assert "switched off" in c.cache_summary()
+
+
+def test_probe_is_not_fooled_by_a_cache_that_only_repeats_identical_requests(endpoint, monkeypatch):
+    """GPT-5.6 and later: the automatic cache ends after the newest message, which differs in every call."""
+    monkeypatch.setattr(llm, "is_local", lambda url: False)
+    endpoint.auto_cache = "whole request"
+    c = llm.Client(endpoint.settings(model="gpt-5.6"))
+    c.probe()
+    assert not c.profile.cache_works and "no prompt caching" in c.cache_summary()
+
+
+def test_probe_prompt_is_above_every_minimum(endpoint):
+    c = llm.Client(endpoint.settings())
+    c.probe()
+    assert len(endpoint.requests[0]["messages"][0]["content"]) > 4096 * 4.2  # characters; log text has fewer per token
+
+
+@pytest.mark.parametrize("model, gap, marker", [
+    ("claude-x", None, {"type": "ephemeral"}), ("claude-x", 60, {"type": "ephemeral"}),
+    ("claude-x", 1200, {"type": "ephemeral", "ttl": "1h"}), ("claude-x", 7200, {"type": "ephemeral"}),
+    ("qwen-x", 1200, {"type": "ephemeral"}),
+])
+def test_claude_gets_the_long_cache_only_when_it_pays(endpoint, model, gap, marker):
+    c = llm.Client(endpoint.settings(model=model))
+    c.profile.cache_mode = "ephemeral"
+    c.classify(ITEMS, PromptBuilder([]).messages(ITEMS), gap=gap)
+    system = endpoint.requests[-1]["messages"][0]["content"]
+    assert system[0]["cache_control"] == marker
+
+
+def test_long_cache_rejected_falls_back_to_the_short_one(endpoint):
+    endpoint.rejects = {"ttl": "cache_control.ttl is not supported for this model"}
+    c = llm.Client(endpoint.settings(model="claude-x"))
+    c.profile.cache_mode = "ephemeral"
+    c.classify(ITEMS, PromptBuilder([]).messages(ITEMS), gap=1200)
+    assert c.profile.cache_mode == "ephemeral" and not c.profile.long_cache
+
+
+@pytest.mark.parametrize("extra, cached, written", [
+    ({"prompt_tokens_details": {"cached_tokens": 3000}}, 3000, 0),  # OpenAI, Gemini, Groq, Mistral, xAI
+    ({"prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 2000}}, 0, 2000),  # OpenRouter, GPT-5.6
+    ({"prompt_tokens_details": {"cached_tokens": 5, "cache_creation_input_tokens": 9}}, 5, 9),
+    ({"cached_tokens": 3000}, 3000, 0),  # Together, Kimi
+    ({"prompt_cache_hit_tokens": 3000, "prompt_cache_miss_tokens": 1000}, 3000, 0),  # DeepSeek
+    ({"cache_read_input_tokens": 1000, "cache_creation_input_tokens": 2000, "prompt_tokens_details": None}, 1000, 2000),  # LiteLLM
+    ({"prompt_tokens_details": {"cached_tokens": None}}, 0, 0),
+    ({}, 0, 0),
+])
+def test_every_way_to_report_cached_tokens(endpoint, extra, cached, written):
+    endpoint.usage = {"prompt_tokens": 4000, "completion_tokens": 10, "total_tokens": 4010, **extra}
+    _, usage = ask(llm.Client(endpoint.settings()))
+    assert (usage.prompt, usage.cached, usage.written) == (4000, cached, written)
+    assert usage.premium == written * 0.25
+
+
+# ------------------------------------------------------------------ Anthropic's own API
+def claude(endpoint, **kw):
+    c = llm.connect(endpoint.settings(api="anthropic", model="claude-x", **kw))
+    assert isinstance(c, llm.AnthropicClient)
+    return c
+
+
+def test_claude_is_called_through_its_own_api(endpoint):
+    endpoint.key = "sk-test"
+    c = claude(endpoint)
+    verdicts, first = ask(c)
+    _, second = ask(c)
+    body = endpoint.requests[0]
+    assert len(verdicts) == 2 and len(endpoint.requests) == 2
+    assert body["system"][0]["cache_control"] == {"type": "ephemeral"} and body["messages"][0]["role"] == "user"
+    assert body["output_config"]["effort"] == "low" and body["output_config"]["format"]["type"] == "json_schema"
+    assert not {"temperature", "prompt_cache_key", "response_format"} & set(body)
+    # input_tokens leaves the cached part out, prompt must not
+    assert first.written > 1000 and first.prompt > first.written and first.premium == first.written * 0.25
+    assert second.cached == first.written and second.prompt == first.prompt and not second.written
+
+
+def test_claude_probe_models_and_older_models(endpoint, tmp_path):
+    endpoint.rejects = {"effort": "This model does not support the effort parameter."}
+    c = llm.connect(endpoint.settings(api="anthropic", model="claude-x"), tmp_path / "p.json")
+    c.probe()
+    assert c.profile.cache_works and not c.profile.effort and c.profile.json_mode == "json_schema"
+    assert c.profile.chars_per_token == pytest.approx(4, rel=0.1)
+    assert c.models() == ["fake-large", "fake-small"]
+
+
+def test_claude_refusal_and_cut_replies(endpoint):
+    endpoint.stop_reason = "refusal"
+    with pytest.raises(llm.BadReply, match="declined"):
+        ask(claude(endpoint))
+    endpoint.stop_reason = "schema_enforcement_failed"
+    endpoint.reply = lambda items: ""
+    endpoint.requests.clear()
+    with pytest.raises(llm.BadReply):
+        ask(claude(endpoint))
+    assert [r["max_tokens"] for r in endpoint.requests] == [4096, 16384]
+
+
+@pytest.mark.parametrize("url, api, want", [
+    ("https://api.anthropic.com", "auto", True), ("https://api.anthropic.com/v1/", "auto", True),
+    ("https://api.anthropic.com/v1/messages", "auto", True), ("https://api.deepseek.com/anthropic", "auto", True),
+    ("https://api.openai.com/v1", "auto", False), ("https://openrouter.ai/api/v1", "auto", False),
+    ("http://litellm:4000", "anthropic", True), ("https://api.anthropic.com", "openai", False),
+])
+def test_which_api(url, api, want):
+    from logpack.config import LLMSettings
+    assert llm.speaks_anthropic(LLMSettings(base_url=url, api=api)) is want
 
 
 def test_missing_usage_is_estimated(endpoint):
@@ -116,7 +235,7 @@ def test_parse_rejects(text):
 
 def test_models_adds_missing_v1(endpoint):
     c = llm.Client(endpoint.settings(base_url=endpoint.url.removesuffix("/v1")))
-    assert c.models() == ["fake-large", "fake-small"]
+    assert c.models() == ["fake-large", "fake-small"], "without Gemini's models/ in front"
     assert c.base_url == c.settings.base_url == endpoint.url
 
 

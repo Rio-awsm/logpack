@@ -16,9 +16,10 @@ class FakeEndpoint:
         self.rejects: dict[str, str] = {}
         self.reply = None  # callable(items) -> str, to answer something odd
         self.status = 0  # answer every chat request with this error
-        self.auto_cache = False
-        self.explicit_cache = False
-        self.usage = True
+        self.auto_cache = False  # True: any prompt with a known system part | "whole request"
+        self.explicit_cache = ""  # the marker it understands: cache_control | prompt_cache_breakpoint
+        self.usage = True  # False: leave it out | a dict to send instead
+        self.stop_reason = "end_turn"  # Anthropic format only
         self.key = ""
         self.prefix = "/v1"
         self.delay = 0.0
@@ -41,7 +42,7 @@ class FakeEndpoint:
                 self.wfile.write(data)
 
             def allowed(self):
-                if fake.key and self.headers.get("Authorization") != f"Bearer {fake.key}":
+                if fake.key and fake.key not in (self.headers.get("x-api-key"), self.headers.get("Authorization", "").removeprefix("Bearer ")):
                     self.answer(401, {"error": {"message": "bad key"}})
                     return False
                 if not self.path.startswith(fake.prefix + "/"):
@@ -52,12 +53,13 @@ class FakeEndpoint:
             def do_GET(self):
                 if self.allowed():
                     self.answer(200, {"object": "list", "data": [
-                        {"id": i, "object": "model", "created": 0, "owned_by": "x"} for i in ("fake-small", "fake-large")]})
+                        {"id": i, "object": "model", "created": 0, "owned_by": "x"} for i in ("fake-small", "models/fake-large")]})
 
             def do_POST(self):
                 raw = self.rfile.read(int(self.headers["Content-Length"])).decode()
                 if self.allowed():
-                    self.answer(*fake.chat(json.loads(raw), raw))
+                    answer = fake.messages if self.path.endswith("/messages") else fake.chat
+                    self.answer(*answer(json.loads(raw), raw))
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.server.daemon_threads = True
@@ -74,24 +76,41 @@ class FakeEndpoint:
                 return 400, {"error": {"message": message}}
         system = next((m["content"] for m in body["messages"] if m["role"] == "system"), "")
         text = system if isinstance(system, str) else system[0]["text"]
-        marked = isinstance(system, list)
         prompt, cached = len(raw) // 4, 0
-        if self.explicit_cache and marked:
+        key = raw if self.auto_cache == "whole request" else text
+        if (self.auto_cache or self.explicit_cache and isinstance(system, list) and self.explicit_cache in system[0]) and key in self._seen:
             cached = len(text) // 4
-        elif self.auto_cache and text in self._seen:
-            cached = len(text) // 4
-        self._seen.add(text)
+        self._seen.add(key)
+        content = self.answer_to(body["messages"][-1]["content"])
+        usage = {"prompt_tokens": prompt, "completion_tokens": len(content) // 4, "total_tokens": 0,
+                 "prompt_tokens_details": {"cached_tokens": cached}} if self.usage is True else self.usage or None
+        return 200, {"id": "x", "object": "chat.completion", "created": 0, "model": body["model"], "usage": usage,
+                     "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": content}}]}
+
+    def messages(self, body, raw):
+        """Anthropic's format."""
+        self.requests.append(body)
+        for word, message in self.rejects.items():
+            if f'"{word}"' in raw:
+                return 400, {"type": "error", "error": {"type": "invalid_request_error", "message": message}}
+        text = body["system"][0]["text"] if "system" in body else ""
+        total, read, written = len(raw) // 4, 0, 0
+        if text and "cache_control" in body["system"][0]:
+            read, written = (len(text) // 4, 0) if text in self._seen else (0, len(text) // 4)
+            self._seen.add(text)
+        content = self.answer_to(body["messages"][-1]["content"])
+        return 200, {"id": "msg_x", "type": "message", "role": "assistant", "model": body["model"], "stop_reason": self.stop_reason,
+                     "stop_sequence": None, "content": [{"type": "thinking", "thinking": "", "signature": "s"}, {"type": "text", "text": content}],
+                     "usage": {"input_tokens": total - read - written, "cache_read_input_tokens": read,
+                               "cache_creation_input_tokens": written, "output_tokens": 5}}
+
+    def answer_to(self, user):
         items = []
-        user = body["messages"][-1]["content"]
         if "## Classify" in user:
             for line in user.split("## Classify")[1].splitlines()[1:]:
                 cid, _, template = line.partition(" | ")
                 items.append((int(cid), template))
-        content = self.reply(items) if self.reply and items else json.dumps({"results": [verdict(*i) for i in items]})
-        usage = {"prompt_tokens": prompt, "completion_tokens": len(content) // 4, "total_tokens": 0,
-                 "prompt_tokens_details": {"cached_tokens": cached}} if self.usage else None
-        return 200, {"id": "x", "object": "chat.completion", "created": 0, "model": body["model"], "usage": usage,
-                     "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": content}}]}
+        return self.reply(items) if self.reply and items else json.dumps({"results": [verdict(*i) for i in items]})
 
     def settings(self, **kw):
         return config.LLMSettings(**{"base_url": self.url, "api_key": self.key, "model": "fake-small", "timeout": 10, **kw})

@@ -10,10 +10,8 @@ from collections import deque
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from openai import APIStatusError
-
 from logpack import config, llm
-from logpack.cluster import CONTINUATION, Clusterer, is_urgent
+from logpack.cluster import CONTINUATION, Clusterer, is_urgent, moment
 from logpack.metrics import Metrics, Totals
 from logpack.prompt import PromptBuilder
 from logpack.store import Pattern, Store, now_iso, template_hash
@@ -23,6 +21,7 @@ log = logging.getLogger("logpack")
 MAX_ATTEMPTS = 3  # times a template may come back without a usable verdict before it is left alone
 MAX_SOURCES = 50  # per pattern
 BACKOFF_FIRST, BACKOFF_MAX = 10.0, 300.0
+HUMAN = {"alert": "a problem", "watch": "something to watch", "ignore": "normal"}
 
 
 @dataclass
@@ -40,9 +39,10 @@ class Call:
 class _Request(threading.Thread):
     """One classification request. A daemon thread, so quitting never waits for the network."""
 
-    def __init__(self, client: llm.Client, items: list[tuple[int, str]], messages: list[dict], system_hash: str, ttl: str):
+    def __init__(self, client: llm.Client, items: list[tuple[int, str]], messages: list[dict], system_hash: str, ttl: int,
+                 gap: float | None = None):
         super().__init__(daemon=True, name="logpack-llm")
-        self.client, self.items, self.messages, self.system_hash, self.ttl = client, items, messages, system_hash, ttl
+        self.client, self.items, self.messages, self.system_hash, self.ttl, self.gap = client, items, messages, system_hash, ttl, gap
         self.verdicts: list[llm.Verdict] = []
         self.usage = llm.Usage()
         self.error: Exception | None = None
@@ -53,7 +53,7 @@ class _Request(threading.Thread):
             if not self.client.profile.probed:
                 self.client.probe(lambda msg: log.info("llm setup: %s", msg))
             t0 = time.perf_counter()
-            self.verdicts, self.usage = self.client.classify(self.items, self.messages, self.ttl)
+            self.verdicts, self.usage = self.client.classify(self.items, self.messages, self.ttl, self.gap)
             self.secs = time.perf_counter() - t0
         except Exception as e:  # reported by the pipeline, which decides when to retry
             self.error = e
@@ -71,16 +71,16 @@ def _error_text(body) -> str | None:
 
 def describe_error(e: Exception) -> str:
     """One line a person can act on, for an LLM request that failed."""
-    if isinstance(e, APIStatusError):
+    if status := getattr(e, "status_code", None):  # an answer with an error status, from either SDK
         hint = {401: "check the API key", 403: "the key may not use this model", 404: "check the base URL and model name",
-                429: "rate limited or out of quota"}.get(e.status_code, "")
+                429: "rate limited or out of quota"}.get(status, "")
         text = " ".join(str(_error_text(e.body) or e.message).split())[:300]
-        return f"HTTP {e.status_code}{f' ({hint})' if hint else ''}: {text}"
+        return f"HTTP {status}{f' ({hint})' if hint else ''}: {text}"
     return f"{type(e).__name__}: {' '.join(str(e).split())[:200]}"
 
 
 class Pipeline:
-    def __init__(self, data_dir: Path | None = None, client: llm.Client | None = None, ttl: str = config.CACHE_TTL_STREAM,
+    def __init__(self, data_dir: Path | None = None, client: llm.Client | None = None, ttl: int = config.CACHE_TTL_STREAM,
                  reset: bool = False, forget: bool = False):
         """data_dir None keeps everything in memory. client None clusters without classifying."""
         self.client, self.ttl = client, ttl
@@ -113,6 +113,7 @@ class Pipeline:
         self._request: _Request | None = None
         self._cache_born: dict[str, float] = {}  # system hash -> when its explicit cache was created
         self._call_times: deque[float] = deque()
+        self._called_at = 0.0
         self._backoff = 0.0
         self._retry_at = 0.0
         self.error = ""
@@ -130,7 +131,9 @@ class Pipeline:
         self.totals.raw_chars += len(raw)
         if r is CONTINUATION:  # part of the message before it; a pattern per stack frame would only cost calls
             return None
-        cid, ts, wall = r["cluster_id"], r["ts"] or ts or now_iso(), time.time()
+        # what the line says itself, unless only the source (Docker, journald) knows the time zone
+        own = r["ts"] if r["ts"] and not (ts and moment(ts) and not moment(r["ts"])) else None
+        cid, ts, wall = r["cluster_id"], own or ts or now_iso(), time.time()
         p = self.patterns.get(cid)
         if p is None:
             p = self.patterns[cid] = Pattern(0, ts, ts, 0.0)
@@ -198,8 +201,11 @@ class Pipeline:
             if len(items) >= self._batch_size:
                 break
         if items:
+            gap = now - self._called_at if self._called_at else None
+            self._called_at = now
             self._call_times.append(now)
-            self._request = _Request(self.client, items, self.prompt.messages(items), self.prompt.system_hash, self.ttl)
+            self._request = _Request(self.client, items, self.prompt.messages(items), self.prompt.system_hash,
+                                     self.ttl, gap)
             self._request.start()
 
     def finish(self, timeout: float = 600.0) -> None:
@@ -233,8 +239,8 @@ class Pipeline:
         templates = dict(r.items)
         for v in r.verdicts:
             tpl = templates.pop(v.id, None)
-            if tpl is None:
-                continue  # duplicate id in the reply
+            if tpl is None or template_hash(tpl) in self.verdicts:
+                continue  # a duplicate id in the reply, or a person was faster
             self.store.save_analysis(tpl, v.name, v.severity, v.action, v.reason, self.client.model)
             self.verdicts[template_hash(tpl)] = (v.name, v.severity, v.action, v.reason)
             self.prompt.add_analyzed(v.id, tpl, v.name, v.severity, v.action)
@@ -251,14 +257,33 @@ class Pipeline:
                 self.pending.pop(cid, None)
                 log.warning("no verdict after %d attempts, skipping: %s", MAX_ATTEMPTS, templates[cid][:200])
 
+    def mark(self, cid: int, action: str) -> None:
+        """Replace the verdict of a pattern by a person's. The model sees it from now on as a known pattern."""
+        tpl = self.templates.get(cid)
+        if tpl is None:
+            return
+        name, severity, was, reason = self.verdict(cid) or (" ".join(tpl.split())[:80], "medium", None, "")
+        severity = {"ignore": "low", "watch": "medium", "alert": severity if severity in ("high", "critical") else "high"}[action]
+        said = reason.partition(" The AI said: ")[2] or (f"{reason}" if was else "")
+        reason = f"You marked this as {HUMAN[action]}." + (f" The AI said: {said}" if said else "")
+        self.store.save_analysis(tpl, name, severity, action, reason, "you")
+        self.verdicts[template_hash(tpl)] = (name, severity, action, reason)
+        self.prompt.add_analyzed(cid, tpl, name, severity, action)
+        self.classified_cids.add(cid)
+        self.pending.pop(cid, None)
+
     def _account(self, r: _Request, usage: llm.Usage) -> None:
         t = self.totals
         t.calls += 1
         t.prompt += usage.prompt
         t.cached += usage.cached
         t.output += usage.output
-        if self.client.explicit_cache and usage.cached:
-            ttl, now = float(self.ttl.rstrip("s")), time.monotonic()
+        t.written += usage.written
+        t.write_premium += usage.premium
+        if usage.cached:
+            self.client.profile.cache_works = True  # setup may have missed it, e.g. with a slow cache
+        if self.client.cache_mode == "seconds" and usage.cached:
+            ttl, now = self.ttl, time.monotonic()
             born = self._cache_born.get(r.system_hash)
             if born is None or now - born > ttl:  # new prompt, or the earlier cache has expired
                 self._cache_born[r.system_hash] = now

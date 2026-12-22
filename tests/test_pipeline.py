@@ -128,9 +128,58 @@ def test_eviction_keeps_everything_consistent(monkeypatch, tmp_path):
     p.close()
 
 
+def test_marking_survives_a_restart_and_teaches_the_model(endpoint, client, tmp_path):
+    p = Pipeline(tmp_path / "d", client)
+    p.feed(LINES[0])
+    p.finish()
+    cid = next(iter(p.patterns))
+    p.mark(cid, "watch")
+    p.mark(cid, "ignore")
+    p.mark(999, "ignore")  # gone meanwhile
+    assert p.verdict(cid)[3] == "You marked this as normal. The AI said: because"
+    p.close()
+    p = Pipeline(tmp_path / "d", client)
+    assert p.verdict(cid)[1:3] == ("low", "ignore")
+    p.feed(LINES[1])
+    p.mark(max(p.patterns), "alert")  # before the model had a look
+    p.finish()
+    assert p.verdict(max(p.patterns))[1:] == ("high", "alert", "You marked this as a problem.")
+    p.feed(LINES[2])
+    p.finish()
+    system = endpoint.requests[-1]["messages"][0]["content"]
+    assert f"\n{cid} | low/ignore | " in system and f"\n{cid} | critical/alert" not in system
+    p.close()
+
+
+def test_call_gap_reaches_the_client(client, monkeypatch):
+    gaps = []
+    real = client.classify
+    monkeypatch.setattr(client, "classify", lambda items, messages, ttl=0, gap=None: gaps.append(gap) or real(items, messages))
+    client.profile.probed = True
+    p = Pipeline(client=client)
+    p.feed(LINES[0])
+    p.finish()
+    p._called_at -= 1200
+    p.feed(LINES[1])
+    p.finish()
+    assert gaps[0] is None and 1200 <= gaps[1] < 1210
+
+
 def test_costs():
     from logpack.metrics import Metrics, Totals
     t = Totals(lines=10, raw_chars=4_000_000, calls=2, prompt=10_000, cached=8_000, output=1_000)
     m = Metrics.build(t, 3, config.LLMSettings(price_input=1.0, price_cached=0.1, price_output=2.0), (4.0, True))
     assert m.cost_raw == pytest.approx(1.0) and m.cost == pytest.approx((2_000 + 800 + 2_000) / 1e6)
+    t.write_premium = 4_000 * 0.25  # 4,000 tokens stored in a five minute cache
+    assert Metrics.build(t, 3, config.LLMSettings(price_input=1.0, price_cached=0.1, price_output=2.0), (4.0, True)).cost == pytest.approx(5_800 / 1e6)
     assert not Metrics.build(t, 3, config.LLMSettings(), (4.0, True)).priced
+
+
+def test_the_time_zone_of_the_source_is_used_when_the_line_names_none():
+    p = Pipeline()
+    times = []
+    for line, given in (("2026-10-10 14:00:00 INFO up", "2026-10-10T14:00:00.1Z"), ("2026-10-10T14:00:00+02:00 INFO up", "2026-10-10T12:00:00.1Z"),
+                        ("2026-10-10 14:00:00 INFO up", None), ("2026-10-10 14:00:00 INFO up", "2026-10-10 15:00:00")):
+        cid, _ = p.feed(line, "api", given)
+        times.append(p.patterns[cid].last_ts)
+    assert times == ["2026-10-10T14:00:00.1Z", "2026-10-10T14:00:00+02:00", "2026-10-10 14:00:00", "2026-10-10 14:00:00"]

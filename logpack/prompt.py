@@ -5,8 +5,9 @@
 
 The system block must stay byte-identical between calls or the cache is lost, so it holds no
 counts or timestamps. It changes only on a re-snapshot (tail grew past RESNAPSHOT_AFTER).
-Providers only cache prompts above a minimum size (2,048 tokens on gemini-2.5-flash-lite), so the
-preamble alone is sized to clear that. Whether and how a cache is requested is up to llm.Client.
+Providers only cache prompts above a minimum size. The preamble alone (about 2,500 tokens) clears the
+usual 512 to 2,048; for the models that want 4,096 (Claude Haiku 4.5 and Opus 4.5/4.6, Gemini 3) caching
+starts once the catalog has filled up a little. Whether and how a cache is requested is up to llm.Client.
 """
 import hashlib
 
@@ -149,7 +150,8 @@ class PromptBuilder:
         self._rebuild()
 
     def _rebuild(self):
-        self.snapshot = self.snapshot[-config.CATALOG_MAX:]
+        latest = {k[0]: k for k in self.snapshot}  # a pattern judged again counts once, with the newer verdict
+        self.snapshot = list(latest.values())[-config.CATALOG_MAX:]
         body = "\n".join(catalog_line(*k) for k in self.snapshot) or "(none yet)"
         self.system_text = f"{PREAMBLE}\n\n## KNOWN PATTERNS (id | severity/action | name | template)\n{body}"
         self.system_hash = hashlib.sha256(self.system_text.encode()).hexdigest()[:8]

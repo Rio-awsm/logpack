@@ -50,13 +50,14 @@ def test_wizard(endpoint, monkeypatch):
     from rich.console import Console
 
     from logpack import onboard
-    answers = iter([endpoint.url.removesuffix("/v1"), "", "small", "n", "fake-small", "", "y", "n"])
+    answers = iter([endpoint.url.removesuffix("/v1"), "", "small", "n", "fake-small", "", "y", "y", "k8s", "echo hello", "n", "n"])
     monkeypatch.setattr("rich.console.Console.input", lambda self, *a, **k: next(answers))
     monkeypatch.setattr(onboard.shutil, "which", lambda name: None)
     monkeypatch.setattr(onboard, "COMMON_LOGS", [])
     s, out = config.Settings(), StringIO()
     assert onboard.wizard(s, Console(file=out, width=200))
     assert s.llm.base_url == endpoint.url and s.llm.model == "fake-small", out.getvalue()
+    assert [(c.name, c.command) for c in s.connectors] == [("k8s", "echo hello")]
     assert s.sources.syslog_port == config.DEFAULT_SYSLOG_PORT and s.sources.files == []
 
 

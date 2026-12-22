@@ -83,6 +83,26 @@ def test_ingest_classify_and_alert(start, endpoint):
     assert request(f"{srv.url}/api/state?since=0")["rows"][0]["severity"] == "critical"
 
 
+def test_a_person_overrules_the_model(start, endpoint):
+    srv = start(client=llm.Client(endpoint.settings()), token="s3cret")
+    feed = RemoteFeed(srv.url, "s3cret")
+    post(f"{srv.url}/ingest?source=api", b"ERROR [db] refused\n", {"Authorization": "Bearer s3cret"})
+    row = wait_for(lambda: (rows := feed.state()["rows"]) and rows[0]["severity"] and rows[0])
+    assert row["action"] == "alert"
+    feed.mark(row["cid"], "ignore")
+    row = wait_for(lambda: (r := feed.state()["rows"][0])["action"] == "ignore" and r)
+    assert row["severity"] == "low" and row["reason"] == "You marked this as normal. The AI said: because"
+    for data, kind, status in ((b'{"cid": 1, "action": "ignore"}', "text/plain", 415), (b'{"cid": 1, "action": "x"}', "application/json", 400),
+                               (b"[]", "application/json", 400)):
+        async def go():
+            async with aiohttp.ClientSession(headers={"Authorization": "Bearer s3cret", "Content-Type": kind}) as s, \
+                    s.post(f"{srv.url}/api/mark", data=data) as r:
+                return r.status
+        assert asyncio.run(go()) == status
+    with pytest.raises(ServerError, match="token"):
+        RemoteFeed(srv.url).mark(1, "ignore")
+
+
 def test_alert_that_returns_after_silence_is_announced_again(start, endpoint):
     srv = start(client=llm.Client(endpoint.settings()))
     post(f"{srv.url}/ingest?source=api", b"ERROR [db] refused\n")
@@ -170,7 +190,7 @@ def test_dashboard_in_the_browser(start):
                 async with asyncio.timeout(40):
                     async for msg in ws:
                         screen += msg.data if msg.type == aiohttp.WSMsgType.BINARY else b""
-                        if b"checkout-api" in screen and b"LIVE" in screen:
+                        if b"1 log line from" in screen and b"live" in screen:
                             break
             return page, refused.value.status
     page, refused = asyncio.run(go())
@@ -184,7 +204,7 @@ def test_stopping_does_not_wait_for_open_dashboards(start):
         async with aiohttp.ClientSession() as s, s.ws_connect(srv.url + "/ws?width=100&height=30") as ws:
             screen = b""
             async with asyncio.timeout(40):
-                while b"LIVE" not in screen:
+                while b"live" not in screen:
                     screen += (await ws.receive()).data or b""
             t0 = time.monotonic()
             await asyncio.gather(asyncio.to_thread(srv.call, srv.runner.cleanup()), drain(ws))
